@@ -473,7 +473,7 @@ mod tests {
             let bar = tree.nodes.iter().find(|(_, node)| node.label() == Some("Frames read")).expect("named decoder progress");
             let bounds = bar.1.bounds().unwrap();
             assert!(bounds.x0 >= count.x1 && bounds.width() > 0.);
-            assert_eq!(bar.1.numeric_value(), (total != 0).then(|| done as f64 / total as f64));
+            assert_eq!(bar.1.numeric_value(), (total != 0).then_some(done as f64 / total as f64));
         }
     }
 }
