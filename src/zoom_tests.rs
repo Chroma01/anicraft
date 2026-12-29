@@ -226,3 +226,48 @@ fn clicking_the_zoom_field_selects_the_old_number() {
     key(&ctx, &mut app, egui::Key::Enter, Modifiers::NONE);
     assert!((app.view.zoom - 1.5).abs() < 0.01, "typed 150% over the selected 100% zooms to 1.5, got {}", app.view.zoom);
 }
+
+#[test]
+fn presets_cancel_or_step_from_the_manual_scale_without_starting_playback() {
+    let ctx = egui::Context::default();
+    let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some("unused.png".into()));
+    settle(&ctx, &mut app);
+    app.view.fit = false;
+    app.view.zoom = 1.0;
+    settle(&ctx, &mut app);
+    let before = (app.s.history_len(), app.view.zoom);
+    let (field, arrow) = zoom_rects(&ctx);
+    assert!(field.right() <= arrow.left(), "typing and choosing a preset have separate targets");
+    click(&ctx, &mut app, arrow.center(), Modifiers::NONE);
+    key(&ctx, &mut app, egui::Key::ArrowDown, Modifiers::NONE);
+    key(&ctx, &mut app, egui::Key::Escape, Modifiers::NONE);
+    assert_eq!(app.view.zoom, before.1, "leaving a highlighted preset does not apply it");
+    // Escape returns focus to the opener. Reopen by keyboard to step from the checked row.
+    key(&ctx, &mut app, egui::Key::Enter, Modifiers::NONE);
+    assert!(!app.playing, "Enter reopens the menu without reaching Play");
+    key(&ctx, &mut app, egui::Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(app.view.zoom, before.1, "moving the highlight keeps the manual zoom");
+    key(&ctx, &mut app, egui::Key::Enter, Modifiers::NONE);
+    assert_eq!(app.view.zoom, 2.0, "Down moves from 100% to 200%");
+    assert!(!app.playing, "the menu owns Enter");
+    assert!(!app.view.fit && app.zoom_text.is_none());
+    assert_eq!(app.s.history_len(), before.0, "view controls leave document history alone");
+}
+
+#[test]
+fn tab_commits_a_typed_percentage_once_and_a_nonfinite_draft_cannot_move_the_stage() {
+    let ctx = egui::Context::default();
+    let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some("unused.png".into()));
+    settle(&ctx, &mut app);
+    for (draft, expected) in [("132.5%", 1.325), ("NaN", 1.325)] {
+        let (field, _) = zoom_rects(&ctx);
+        click(&ctx, &mut app, field.center(), Modifiers::NONE);
+        clear_field(&ctx, &mut app);
+        let old = app.view.zoom;
+        type_text(&ctx, &mut app, draft);
+        assert_eq!(old, app.view.zoom, "drafting leaves the canvas in place");
+        key(&ctx, &mut app, egui::Key::Tab, Modifiers::NONE);
+        assert!(app.zoom_text.is_none(), "Tab leaves the editing stop");
+        assert!((app.view.zoom - expected).abs() < 1e-6, "valid decimal with percent sign or unchanged prior zoom");
+    }
+}

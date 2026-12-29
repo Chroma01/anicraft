@@ -243,6 +243,8 @@ impl StageView {
 pub struct ZoomDraft {
     pub text: String,
     pub edited: bool,
+    /// Select the whole text in the next pass: the bare number that replaced the shown percentage as focus arrived.
+    pub select: bool,
 }
 
 /// In-progress pointer gesture on the stage.
@@ -5131,26 +5133,28 @@ impl App {
         let mut submit = false;
         let mut cancel = false;
         let title = crate::i18n::t(p.title);
-        crate::windows::new(ctx, title).id(egui::Id::unique(("prompt", p.title))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0]).show(ctx, |ui| {
-            ui.set_min_width(360.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut p.text).desired_width(f32::INFINITY)).named(title);
-            if p.focus {
+        crate::windows::new(ctx, title)
+            .id(egui::Id::unique(("prompt", p.title)))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
                 // What the prompt offers (a name to change) is selected: typing replaces it.
-                crate::theme::focus_selected(ui, &r, &p.text);
-                p.focus = false;
-            }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                submit = true;
-            }
-            ui.horizontal(|ui| {
-                if ui.action(tr!("OK")).clicked() {
+                let r = ui.add(crate::interface::Input::new(&mut p.text).desired_width(f32::INFINITY).name(title).focus_selected_once(p.focus));
+                p.focus &= !crate::interface::holds_focus(&r);
+                if crate::interface::entered(&r) {
                     submit = true;
                 }
-                if ui.action(tr!("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                    cancel = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui.action(tr!("OK")).clicked() {
+                        submit = true;
+                    }
+                    if ui.action(tr!("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        cancel = true;
+                    }
+                });
             });
-        });
         if submit {
             if let Some(p) = self.prompt.take() {
                 // Window › Workspace › Save Workspace… is the shell's (ADR 0075).
@@ -5382,6 +5386,9 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         crate::array_panel::isolate_count_wheel_residue(ctx, raw, self.stage_cache.canvas);
         crate::interface::before_input(ctx, self.prefs.ui_scale);
+        if let Some(palette) = &mut self.palette {
+            palette.typed_return = crate::dialogs::return_carries_text(&raw.events);
+        }
         // Native focus loss does not send a click outside the menu.
         if raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))) {
             egui::Popup::close_all(ctx);
@@ -5993,6 +6000,157 @@ mod clipboard_key_tests {
         let now = elements(&app);
         frame(&ctx, &mut app, input(ctrl(), vec![Event::Cut]));
         assert!(elements(&app) < now, "Ctrl+X cut the selection");
+    }
+
+    /// A form that opens ready to type takes the keyboard once, and the first text typed lands in its field
+    /// (no click): the one-shot `Input::focus_once`, not a per-frame request that fights Craft's edit.
+    #[test]
+    fn typing_reaches_the_command_palette_and_find_fields_without_a_click() {
+        let (ctx, mut app) = app();
+        app.palette = Some(crate::dialogs::Palette::default());
+        for _ in 0..4 {
+            frame(&ctx, &mut app, input(Modifiers::NONE, vec![]));
+        }
+        frame(&ctx, &mut app, input(Modifiers::NONE, vec![Event::Text("zzzz".into())]));
+        for _ in 0..3 {
+            frame(&ctx, &mut app, input(Modifiers::NONE, vec![]));
+        }
+        frame(&ctx, &mut app, input(Modifiers::NONE, vec![Event::Text("q".into())]));
+        assert_eq!(app.palette.as_ref().map(|p| p.query.as_str()), Some("zzzzq"), "the palette keeps what was typed across frames");
+        app.palette = None;
+        crate::find_panel::open(&mut app);
+        for _ in 0..4 {
+            frame(&ctx, &mut app, input(Modifiers::NONE, vec![]));
+        }
+        frame(&ctx, &mut app, input(Modifiers::NONE, vec![Event::Text("ab".into())]));
+        frame(&ctx, &mut app, input(Modifiers::NONE, vec![]));
+        assert_eq!(app.find.text, "ab", "Find takes typing right after it opens");
+        assert!(!app.find.focus, "the one-shot request is spent once the field holds the keyboard");
+    }
+
+    #[test]
+    fn palette_paste_and_enter_use_the_new_query_in_one_frame() {
+        use eframe::App as _;
+
+        let (ctx, mut app) = app();
+        let send = |app: &mut App, events| {
+            let mut raw = input(Modifiers::NONE, events);
+            app.raw_input_hook(&ctx, &mut raw);
+            frame(&ctx, app, raw);
+        };
+        app.palette = Some(crate::dialogs::Palette::default());
+        for _ in 0..4 {
+            send(&mut app, vec![]);
+        }
+        let before = app.s.doc.clone();
+        let enter = Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        send(&mut app, vec![Event::Paste("Keyboard Shortcuts".into()), enter]);
+        assert!(app.palette.is_none());
+        assert!(app.show_shortcuts, "Return must use the pasted query");
+        assert_eq!(app.s.doc, before);
+        assert!(!app.playing);
+    }
+
+    #[test]
+    fn palette_dispatches_the_edit_between_return_down_and_up_once() {
+        use eframe::App as _;
+        let (ctx, mut app) = app();
+        let send = |app: &mut App, events| {
+            let mut raw = input(Modifiers::NONE, events);
+            app.raw_input_hook(&ctx, &mut raw);
+            frame(&ctx, app, raw);
+        };
+        let enter = |pressed| Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        let before = app.s.doc.clone();
+        app.palette = Some(crate::dialogs::Palette::default());
+        for _ in 0..4 {
+            send(&mut app, vec![]);
+        }
+        send(&mut app, vec![Event::Text("K".into())]);
+        assert!(app.palette.is_some());
+        assert!(!app.show_shortcuts);
+        send(&mut app, vec![enter(true), Event::Text("eyboard Shortcuts".into()), enter(false)]);
+        send(&mut app, vec![]);
+        assert!(app.palette.is_none());
+        assert!(app.show_shortcuts);
+        assert_eq!(app.s.doc, before);
+        assert!(!app.playing);
+    }
+
+    #[test]
+    fn only_text_after_a_plain_return_and_before_its_release_is_a_typed_return() {
+        use crate::dialogs::return_carries_text as typed;
+        let key = |key, pressed, modifiers| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        let enter = |pressed| key(egui::Key::Enter, pressed, Modifiers::NONE);
+        let text = || Event::Text("Keyboard Shortcuts".into());
+        assert!(typed(&[enter(true), text()]), "Return, then text before its release");
+        assert!(typed(&[enter(true), text(), enter(false)]), "the release after the text");
+        assert!(typed(&[enter(true), Event::PointerMoved(egui::pos2(1.0, 1.0)), text()]), "a pointer event does not part them");
+        assert!(!typed(&[text(), enter(true)]), "text first: the field's submit has the Return");
+        assert!(!typed(&[enter(true), enter(false), text()]), "text after the release is no press's");
+        assert!(!typed(&[enter(true), Event::Paste("Keyboard Shortcuts".into())]), "a paste is a clipboard event, not typing");
+        assert!(!typed(&[enter(true), Event::Ime(egui::ImeEvent::Commit("か".into())), text()]), "an input method's Return");
+        assert!(!typed(&[enter(true), key(egui::Key::E, true, Modifiers::NONE), text()]), "the text belongs to its own press");
+        assert!(!typed(&[key(egui::Key::Enter, true, ctrl()), text()]), "a chord is not a plain Return");
+        assert!(!typed(&[key(egui::Key::Tab, true, Modifiers::NONE), text()]), "only Return");
+    }
+
+    #[test]
+    fn palette_keeps_a_return_whose_packet_carries_the_next_typing() {
+        use eframe::App as _;
+        let (ctx, mut app) = app();
+        let send = |app: &mut App, events| {
+            let mut raw = input(Modifiers::NONE, events);
+            app.raw_input_hook(&ctx, &mut raw);
+            frame(&ctx, app, raw);
+        };
+        let enter = |pressed| Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        let before = app.s.doc.clone();
+        app.palette = Some(crate::dialogs::Palette::default());
+        for _ in 0..4 {
+            send(&mut app, vec![]);
+        }
+        // The release comes a pass later, as in the palette-return-first recipe.
+        send(&mut app, vec![enter(true), Event::Text("Keyboard Shortcuts".into())]);
+        assert!(app.palette.is_none(), "the Return ran the row for the edited query");
+        assert!(app.show_shortcuts);
+        send(&mut app, vec![enter(false)]);
+        send(&mut app, vec![]);
+        assert!(app.show_shortcuts, "the release runs nothing more");
+        assert_eq!(app.s.doc, before);
+        assert!(!app.playing);
+        // Text typed in a pass with no Return leaves the palette open.
+        app.show_shortcuts = false;
+        app.palette = Some(crate::dialogs::Palette::default());
+        for _ in 0..4 {
+            send(&mut app, vec![]);
+        }
+        send(&mut app, vec![Event::Text("Keyboard Shortcuts".into())]);
+        assert!(app.palette.is_some(), "typing alone runs nothing");
+        assert!(!app.show_shortcuts);
+    }
+
+    #[test]
+    fn the_palette_field_is_as_tall_as_production_s_heading_field() {
+        let (ctx, mut app) = app();
+        ctx.enable_accesskit();
+        app.palette = Some(crate::dialogs::Palette::default());
+        let mut nodes = Vec::new();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(input(Modifiers::NONE, vec![]), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        }
+        let field = nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Command palette")).and_then(|n| n.bounds()).expect("the palette field");
+        // Production's field (A dialogs.rs:329) laid out in the app's style, which the frames above applied.
+        let mut query = String::new();
+        let mut production = 0.0;
+        let mut out = ctx.run_ui(input(Modifiers::NONE, vec![]), |ui| {
+            production = ui.add(egui::TextEdit::singleline(&mut query).font(egui::TextStyle::Heading).desired_width(f32::INFINITY)).rect.height();
+        });
+        out.textures_delta.clear();
+        assert!(production > ctx.global_style().spacing.interact_size.y, "production's Heading field {production} is taller than a control");
+        assert!((field.height() as f32 - production).abs() < 0.5, "palette field {} pt vs production's {production} pt", field.height());
     }
 
     #[test]

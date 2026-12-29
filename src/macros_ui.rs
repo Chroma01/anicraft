@@ -177,56 +177,73 @@ fn save_window(app: &mut App, ctx: &egui::Context) {
     let mut save = false;
     let mut cancel = false;
     let title = tr!("Save As Command");
-    let shown = crate::windows::new(ctx, title).id(egui::Id::unique("save_as_command")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(ctx, |ui| {
-        ui.set_min_width(380.0);
-        ui.horizontal(|ui| {
-            ui.caption(text(Type::Label, tr!("Name")));
-            let r = ui.add(crate::interface::Input::new(&mut d.name).desired_width(280.0).name(tr!("Saved command name")));
-            if d.focus {
-                crate::interface::focus(&r);
-                d.focus = false;
-            }
-            if crate::interface::entered(&r) {
-                save = true;
-            }
-        });
-        ui.add_space(6.0);
-        ui.caption(text(Type::Label, trn!("{n} step, run in order as one undo step:", "{n} steps, run in order as one undo step:", d.steps.len())));
-        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-            for st in &d.steps {
-                ui.horizontal(|ui| {
-                    ui.caption(text(Type::Data, (st.index + 1).to_string()).color(T.text_dim));
-                    ui.caption(text(Type::Body, step_label(&st.label)));
-                    match (&st.refused, &st.note) {
-                        (Some(why), _) => {
-                            ui.caption(text(Type::Caption, tr!("can't be kept: {why}", why = crate::i18n::t_dyn(why))).color(T.error));
+    let shown = crate::windows::new(ctx, title)
+        .id(egui::Id::unique("save_as_command"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
+        .show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            ui.horizontal(|ui| {
+                ui.caption(text(Type::Label, tr!("Name")));
+                let r = ui.add(crate::interface::Input::new(&mut d.name).desired_width(280.0).name(tr!("Saved command name")).focus_once(d.focus));
+                d.focus &= !crate::interface::holds_focus(&r);
+                if crate::interface::entered(&r) {
+                    save = true;
+                }
+            });
+            ui.add_space(6.0);
+            ui.caption(text(
+                Type::Label,
+                trn!("{n} step, run in order as one undo step:", "{n} steps, run in order as one undo step:", d.steps.len()),
+            ));
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                for st in &d.steps {
+                    ui.horizontal(|ui| {
+                        ui.caption(text(Type::Data, (st.index + 1).to_string()).color(T.text_dim));
+                        ui.caption(text(Type::Body, step_label(&st.label)));
+                        match (&st.refused, &st.note) {
+                            (Some(why), _) => {
+                                ui.caption(text(Type::Caption, tr!("can't be kept: {why}", why = crate::i18n::t_dyn(why))).color(T.error));
+                            }
+                            (None, Some(note)) => {
+                                ui.caption(text(Type::Caption, crate::i18n::t_dyn(note)).color(T.text_dim));
+                            }
+                            (None, None) => {}
                         }
-                        (None, Some(note)) => {
-                            ui.caption(text(Type::Caption, crate::i18n::t_dyn(note)).color(T.text_dim));
-                        }
-                        (None, None) => {}
-                    }
-                });
+                    });
+                }
+            });
+            let refused = d.steps.iter().filter(|s| s.refused.is_some()).count();
+            ui.add_space(4.0);
+            if refused > 0 {
+                ui.caption(
+                    text(
+                        Type::Caption,
+                        trn!(
+                            "Take the {n} step that can't be kept out of the picks (Ctrl+click it) to save the others.",
+                            "Take the {n} steps that can't be kept out of the picks (Ctrl+click them) to save the others.",
+                            refused
+                        ),
+                    )
+                    .color(T.error),
+                );
+            } else {
+                ui.caption(text(Type::Caption, tr!("It runs on whatever is selected when you choose it in the Commands menu.")));
             }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let ok = refused == 0 && !d.name.trim().is_empty();
+                if ui.add_enabled(ok, crate::interface::Action::new(tr!("Save"))).clicked() {
+                    save = true;
+                }
+                if ui.action(tr!("Cancel")).clicked() {
+                    cancel = true;
+                }
+            });
         });
-        let refused = d.steps.iter().filter(|s| s.refused.is_some()).count();
-        ui.add_space(4.0);
-        if refused > 0 {
-            ui.caption(text(Type::Caption, trn!("Take the {n} step that can't be kept out of the picks (Ctrl+click it) to save the others.", "Take the {n} steps that can't be kept out of the picks (Ctrl+click them) to save the others.", refused)).color(T.error));
-        } else {
-            ui.caption(text(Type::Caption, tr!("It runs on whatever is selected when you choose it in the Commands menu.")));
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let ok = refused == 0 && !d.name.trim().is_empty();
-            if ui.add_enabled(ok, crate::interface::Action::new(tr!("Save"))).clicked() {
-                save = true;
-            }
-            if ui.action(tr!("Cancel")).clicked() {
-                cancel = true;
-            }
-        });
-    });
     a11y::name_title_bar(&shown, title);
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         cancel = true;
@@ -315,11 +332,8 @@ fn manage_window(app: &mut App, ctx: &egui::Context) {
                 if let Some((k, typed)) = &mut renaming
                     && *k == c.name
                 {
-                    let r = ui.add(crate::interface::Input::new(typed).desired_width(220.0).name(&tr!("New name for “{name}”", name = c.name)));
-                    if app.macros.manage.focus {
-                        crate::interface::focus(&r);
-                        app.macros.manage.focus = false;
-                    }
+                    let r = ui.add(crate::interface::Input::new(typed).desired_width(220.0).name(&tr!("New name for “{name}”", name = c.name)).focus_once(app.macros.manage.focus));
+                    app.macros.manage.focus &= !crate::interface::holds_focus(&r);
                     let enter = crate::interface::entered(&r);
                     if ui.action(tr!("Rename")).clicked() || enter {
                         acts.push(Act::Rename(c.name.clone(), typed.trim().to_string()));

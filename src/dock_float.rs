@@ -61,7 +61,7 @@ fn strip(app: &mut App, ui: &mut egui::Ui, f: &Float, layout: &Layout, anchor: b
         }
         let resp = resp.on_hover_text(tr!("Drag to dock the whole window; drag a tab to move one panel"));
         if let Some(p) = shown {
-            egui::Popup::menu(&resp).show(|ui| crate::dock_ui::panel_menu(ui, at, p, layout, acts));
+            crate::dock_ui::panel_context(ui, &resp, at, p, layout, acts, resp.clicked());
         }
         let r = tab_row(app, ui, at, &f.tabs, f.active, layout, acts);
         if anchor

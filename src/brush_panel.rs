@@ -39,6 +39,10 @@ pub struct BrushLibraryView {
     pub save_name: String,
     /// A brush of yours being renamed: its name, and the new one as typed.
     pub renaming: Option<(String, String)>,
+    /// The inline rename field showed last frame (a rename that appears takes the keyboard).
+    rename_visible: bool,
+    /// The inline rename field has yet to take the keyboard.
+    focus_rename: bool,
     previews: HashMap<u64, egui::TextureHandle>,
 }
 
@@ -141,6 +145,7 @@ fn panel(app: &mut App, ui: &mut egui::Ui) {
     let items = all(app);
     let mut picked: Option<BrushPreset> = None;
     let mut action: Option<(&'static str, serde_json::Value)> = None;
+    let mut rename_visible = false;
     egui::ScrollArea::vertical().id_salt("brush_library_list").max_height(560.0).auto_shrink([false, true]).show(ui, |ui| {
         let header = |ui: &mut egui::Ui, s: &str| {
             ui.add_space(2.0);
@@ -157,11 +162,20 @@ fn panel(app: &mut App, ui: &mut egui::Ui) {
                 && let Some((old, new)) = app.brush_lib.renaming.as_mut()
                 && old == &p.name
             {
-                // Renaming inline: Enter keeps it, Esc or a click elsewhere leaves it.
-                let r = ui.add(egui::TextEdit::singleline(new).desired_width(ui.available_width())).named(tr!("Brush name"));
-                r.request_focus();
-                if r.lost_focus() {
-                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                // Renaming inline: Enter keeps it, Esc or a click elsewhere leaves it. The field
+                // takes the keyboard once when it appears; asking every frame would take it back
+                // from the Escape, Enter or click that ends the rename.
+                app.brush_lib.focus_rename |= !app.brush_lib.rename_visible;
+                rename_visible = true;
+                let r = ui.add(
+                    crate::interface::Input::new(new)
+                        .desired_width(ui.available_width())
+                        .name(tr!("Brush name"))
+                        .focus_once(app.brush_lib.focus_rename),
+                );
+                app.brush_lib.focus_rename &= !crate::interface::holds_focus(&r);
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) || crate::interface::edit_ended(&r) {
+                    if crate::interface::entered(&r) {
                         action = Some(("brush.preset_rename", json!({"name": old, "to": new})));
                     }
                     app.brush_lib.renaming = None;
@@ -218,23 +232,29 @@ fn panel(app: &mut App, ui: &mut egui::Ui) {
             ui.caption(text(Type::Caption, tr!("None yet. Set up a brush in Properties, then save it below.")));
         }
     });
+    app.brush_lib.rename_visible = rename_visible && app.brush_lib.renaming.is_some();
     if let Some(p) = picked {
         choose(app, &p);
     }
     ui.rule();
     // Save the brush in hand under a name.
     ui.horizontal(|ui| {
-        let r = ui.add(egui::TextEdit::singleline(&mut app.brush_lib.save_name).desired_width((ui.available_width() - 110.0).max(80.0)).hint_text(tr!("Name"))).named(tr!("Name for the brush"));
-        if std::mem::take(&mut app.brush_lib.focus_save) {
-            if app.brush_lib.save_name.is_empty() {
-                r.request_focus();
-            } else {
-                crate::theme::focus_selected(ui, &r, &app.brush_lib.save_name);
-            }
-        }
+        // Save… focuses the name: empty, or a brush's own name selected so typing replaces it.
+        let field = crate::interface::Input::new(&mut app.brush_lib.save_name)
+            .desired_width((ui.available_width() - 110.0).max(80.0))
+            .hint_text(tr!("Name"))
+            .name(tr!("Name for the brush"));
+        let r = ui.add(field.focus_selected_once(app.brush_lib.focus_save));
+        app.brush_lib.focus_save &= !crate::interface::holds_focus(&r);
         let enter = crate::interface::entered(&r);
         let name = app.brush_lib.save_name.trim().to_string();
-        if (ui.add_enabled(!name.is_empty(), crate::interface::Action::new(tr!("Save Brush"))).on_hover_text(tr!("Saves the brush in hand as one of yours (one with that name is replaced)")).clicked() || enter) && !name.is_empty() {
+        if (ui
+            .add_enabled(!name.is_empty(), crate::interface::Action::new(tr!("Save Brush")))
+            .on_hover_text(tr!("Saves the brush in hand as one of yours (one with that name is replaced)"))
+            .clicked()
+            || enter)
+            && !name.is_empty()
+        {
             let o = if tool == Tool::PaintBrush { app.paint_brush } else { app.brush };
             let mut params = o.preset(&name).params();
             params["name"] = json!(name);
@@ -568,6 +588,37 @@ mod tests {
         settle(&ctx, &mut app);
         let stroke_saved = app.s.brushes.find("Fine Stroke").expect("saved Paint Brush preset");
         assert!(app.paint_brush.matches(&stroke_saved), "saved preset matches Paint Brush settings");
+    }
+
+    /// The inline rename takes the keyboard when it appears; Escape leaves the preset as it
+    /// was and Enter renames it, once, and either closes the field (production's field asked
+    /// for the keyboard every frame, so neither key could end the rename).
+    #[test]
+    fn inline_preset_name_cancels_or_commits_once() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, Session::default(), Some(std::path::PathBuf::from("unused.png")));
+        app.tool = Tool::Brush;
+        let mut params = app.brush.preset("River").params();
+        params["name"] = serde_json::json!("River");
+        assert!(app.run("brush.preset_save", params).is_some());
+        app.brush_lib.open = true;
+        let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        for (end, name) in [(Key::Escape, "Drift"), (Key::Enter, "Lake")] {
+            app.brush_lib.renaming = Some(("River".into(), "River".into()));
+            let tree = settle(&ctx, &mut app);
+            assert_eq!(Some(tree.focus), find(&tree, Role::TextInput, "Brush name"), "the rename field has the keyboard");
+            run_frame(&ctx, &mut app, vec![key(Key::A, Modifiers::CTRL | Modifiers::COMMAND)]);
+            run_frame(&ctx, &mut app, vec![Event::Text(name.into())]);
+            assert_eq!(app.brush_lib.renaming.as_ref().map(|(_, typed)| typed.as_str()), Some(name), "typing replaces the offered name");
+            run_frame(&ctx, &mut app, vec![key(end, Modifiers::NONE)]);
+            let tree = settle(&ctx, &mut app);
+            assert!(app.brush_lib.renaming.is_none(), "{end:?} ends the rename");
+            assert!(find(&tree, Role::TextInput, "Brush name").is_none(), "{end:?} closes the field");
+            assert_eq!(app.s.brushes.find("River").is_some(), end == Key::Escape);
+            assert_eq!(app.s.brushes.find(name).is_some(), end == Key::Enter);
+            assert_eq!(app.s.brushes.user().len(), 1, "one preset of yours either way");
+        }
     }
 
     /// Clicking Properties' Save… while an inline rename is active in Brush Library ends the

@@ -538,12 +538,14 @@ pub fn context_menu(app: &mut App, ui: &mut egui::Ui) {
     }
     if selected {
         ui.rule();
-        ui.menu_button(tr!("Transform"), |ui| {
+        // Craft submenu rows on egui's menu stack, as the selection menu's Transform and Align (stage.rs): hover, the
+        // arrow keys and close-on-pick behave as the egui submenus did.
+        ui.submenu(tr!("Transform"), |ui| {
             for id in ["modify.rotate_cw", "modify.rotate_ccw", "modify.flip_h", "modify.flip_v"] {
                 crate::menus::cmd_item(app, ui, id);
             }
         });
-        ui.menu_button(tr!("Align"), |ui| {
+        ui.submenu(tr!("Align"), |ui| {
             for id in ["align.left", "align.hcenter", "align.right", "align.top", "align.vcenter", "align.bottom"] {
                 crate::menus::cmd_item(app, ui, id);
             }
@@ -554,7 +556,7 @@ pub fn context_menu(app: &mut App, ui: &mut egui::Ui) {
         crate::menus::cmd_item(app, ui, id);
     }
     if !selected {
-        ui.separator();
+        ui.rule();
         crate::menus::cmd_item(app, ui, "doc.set_stage");
     }
 }

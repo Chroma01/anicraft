@@ -116,9 +116,15 @@ fn layer_row(app: &mut App, ui: &mut egui::Ui, layer: &Layer, frame: u32) {
             app.run("layer.select", json!({"layer": layer.id.0}));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut attached = layer.attached;
-            if ui.toggle_value(&mut attached, text(Type::Label, tr!("Attach"))).named(&tr!("Attach {layer} to camera", layer = layer.name)).on_hover_text(tr!("Attach Layer to Camera: the layer stays where it is on screen while the camera moves")).changed() {
-                app.run("layer.set_attached", json!({"layer": layer.id.0, "attached": attached}));
+            // A Craft toggle in the Label face, as production's toggle_value: a click flips it.
+            let attached = layer.attached;
+            if ui
+                .choice(attached, text(Type::Label, tr!("Attach")))
+                .named(&tr!("Attach {layer} to camera", layer = layer.name))
+                .on_hover_text(tr!("Attach Layer to Camera: the layer stays where it is on screen while the camera moves"))
+                .clicked()
+            {
+                app.run("layer.set_attached", json!({"layer": layer.id.0, "attached": !attached}));
             }
             key_button(app, ui, layer, frame);
             let mut v = depth;
@@ -171,5 +177,55 @@ mod tests {
             assert!((track_depth(track_pos(d)) - d).abs() <= 1.0, "{d}");
         }
         assert_eq!(track_depth(f32::NAN), MIN_DEPTH);
+    }
+
+    /// A layer row's Attach is a toggle named for its layer: its state is the layer's, a click
+    /// attaches the layer to the camera as one undoable step, and a second click detaches it.
+    #[test]
+    fn a_rows_attach_toggle_sets_the_layer_on_the_camera_and_undoes() {
+        use egui::accesskit::{Node, NodeId, Toggled};
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let session = anicraft_engine::Session::new(anicraft_engine::doc::sample::demo());
+        let mut app = App::with_context(&ctx, session, Some(std::path::PathBuf::from("unused.png")));
+        app.open_panel(Some("layerdepth"));
+        let frame = |ctx: &egui::Context, app: &mut App, events: Vec<Event>| -> Vec<(NodeId, Node)> {
+            let input =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 940.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        for _ in 0..3 {
+            frame(&ctx, &mut app, Vec::new());
+        }
+        let layer = app.s.doc.timeline(0).layers.iter().find(|l| !l.attached && l.kind == LayerKind::Normal).cloned().expect("a free layer");
+        let name = tr!("Attach {layer} to camera", layer = layer.name).to_string();
+        let attached = |app: &App| app.s.doc.timeline(0).layers.iter().find(|l| l.id == layer.id).map(|l| l.attached);
+        let toggle = |ctx: &egui::Context, app: &mut App| -> Node {
+            frame(ctx, app, Vec::new());
+            let nodes = frame(ctx, app, Vec::new());
+            nodes.into_iter().map(|(_, n)| n).find(|n| n.label() == Some(name.as_str())).expect("the row's Attach toggle")
+        };
+        let click = |ctx: &egui::Context, app: &mut App| {
+            let b = toggle(ctx, app).bounds().expect("on screen");
+            let pos = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            frame(ctx, app, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(ctx, app, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+            }
+        };
+        assert_eq!(toggle(&ctx, &mut app).toggled(), Some(Toggled::False));
+        let steps = app.s.history_len();
+        click(&ctx, &mut app);
+        assert_eq!(attached(&app), Some(true), "a click attaches the layer");
+        assert_eq!(toggle(&ctx, &mut app).toggled(), Some(Toggled::True));
+        assert_eq!(app.s.history_len(), steps + 1, "one step");
+        app.run("edit.undo", json!({}));
+        assert_eq!(attached(&app), Some(false), "undone");
+        click(&ctx, &mut app);
+        click(&ctx, &mut app);
+        assert_eq!(attached(&app), Some(false), "a second click detaches it");
     }
 }

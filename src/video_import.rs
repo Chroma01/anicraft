@@ -4,13 +4,17 @@
 //! once, at the end, through `file.import_video` (one undo step); a cancel or a failure leaves
 //! it as it was. Reference videos' pictures for the stage come from [`stage_frames`].
 
-use crate::interface::EditorUi as _;
 use crate::a11y::Named;
 use crate::app::App;
+use crate::interface::EditorUi as _;
 use crate::theme::{FORM_LABEL_DIALOG, T, TARGET, Type, form_note, form_row, text};
 use anicraft_engine::EngineError;
 use anicraft_engine::publish::Control;
 use anicraft_engine::video::{self, Options, Prepared, Probe, RefFrame};
+use craft::ui::choice::{Radio, RadioGroup};
+use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::{Progress, Spinner};
+use craft::ui::layout_components::Stack;
 use egui::Key;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -245,8 +249,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             View::Importing(control) => progress(ui, &control, &mut close),
             View::Reading => {
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.caption(text(Type::Body, tr!("Reading the video with ffmpeg…")));
+                    let reading = tr!("Reading the video with ffmpeg…");
+                    Spinner::new().label(reading).show(ui);
+                    ui.caption(text(Type::Body, reading));
                 });
                 buttons(ui, None, &mut submit, &mut close);
             }
@@ -291,12 +296,22 @@ fn buttons(ui: &mut egui::Ui, ok: Option<&str>, submit: &mut bool, close: &mut b
     });
 }
 
+fn frame_count(ui: &mut egui::Ui, done: u64, total: u64) {
+    // The exact frame count stays readable regardless of the fill behind
+    // the track. A decoder with no estimate must not announce zero percent.
+    ui.horizontal(|ui| {
+        ui.caption(text(Type::DataSmall, format!("{done} / {total}")));
+        let bar = if total > 0 { Progress::new(done as f32 / total as f32) } else { Progress::indeterminate() };
+        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), TARGET));
+        bar.label(tr!("Frames read")).show_at(ui, rect);
+    });
+}
+
 /// The decode's progress, with Cancel.
 fn progress(ui: &mut egui::Ui, control: &Control, close: &mut bool) {
     let (done, total) = control.progress();
-    let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
     ui.caption(text(Type::Body, tr!("Reading frames with ffmpeg. The document changes when it is done.")));
-    ui.add(egui::ProgressBar::new(frac).desired_width(ui.available_width()).text(text(Type::DataSmall, format!("{done} / {total}")))).named(tr!("Frames read"));
+    frame_count(ui, done, total);
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let cancelling = control.cancelled();
@@ -325,20 +340,24 @@ fn form(app: &App, ui: &mut egui::Ui, d: &mut VideoImport, probe: &Probe) {
     });
     ui.add_space(4.0);
     form_row(ui, FORM_LABEL_DIALOG, tr!("Import as"), |ui| {
-        ui.vertical(|ui| {
-            if ui.radio(d.mode == Mode::Frames, tr!("Frames in the document")).on_hover_text(tr!("The video's frames become bitmaps on a new layer, one keyframe each at the document's frame rate, with its sound. They are saved in the document and export with the movie")).clicked() {
-                d.mode = Mode::Frames;
-            }
-            let can = probe.duration.is_some();
-            let r = ui.add_enabled(can, egui::RadioButton::new(d.mode == Mode::Reference, tr!("Reference layer for tracing")));
-            let r = if can {
-                r.on_hover_text(tr!("A locked guide layer under your artwork shows the video as you scrub and play. The video stays a file on this computer and is never in the movie or an export"))
-            } else {
-                r.on_disabled_hover_text(tr!("This file doesn't say how long it is, so it can only come in as frames"))
-            };
-            if r.clicked() {
-                d.mode = Mode::Reference;
-            }
+        RadioGroup::new(tr!("Import as"), Bind::bound(&mut d.mode)).show(ui, |ui, _| {
+            // Production's radios one under another: a 28 pt row and the 6 pt item spacing (Craft's Stack gap).
+            Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
+                let first = crate::interface::radio(ui, Radio::new(Mode::Frames).label(tr!("Frames in the document"))).on_hover_text(tr!("The video's frames become bitmaps on a new layer, one keyframe each at the document's frame rate, with its sound. They are saved in the document and export with the movie"));
+                if first.clicked() {
+                    crate::interface::focus(&first);
+                }
+                let can = probe.duration.is_some();
+                let r = crate::interface::radio(ui, Radio::new(Mode::Reference).label(tr!("Reference layer for tracing")).enabled(can));
+                if r.clicked() {
+                    crate::interface::focus(&r);
+                }
+                if can {
+                    r.on_hover_text(tr!("A locked guide layer under your artwork shows the video as you scrub and play. The video stays a file on this computer and is never in the movie or an export"))
+                } else {
+                    r.on_disabled_hover_text(tr!("This file doesn't say how long it is, so it can only come in as frames"))
+                };
+            });
         });
     });
     let last = probe.duration.map_or(86_400.0, |s| (s - 0.01).max(0.0));
@@ -425,4 +444,36 @@ pub fn stage_frames(app: &mut App, ctx: &egui::Context, doc: &anicraft_engine::d
         None => app.video_failed = None,
     }
     shown.frames
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoder_frame_estimate_keeps_counts_and_progress_separate() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        for (done, total) in [(0, 0), (3, 8)] {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut frame = ctx.run_ui(Default::default(), |ui| frame_count(ui, done, total));
+            frame.textures_delta.clear();
+            let tree = frame.platform_output.accesskit_update.expect("progress accessibility");
+            let label = format!("{done} / {total}");
+            let count = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.value() == Some(label.as_str()) || node.label() == Some(label.as_str()))
+                .expect("readable frame count")
+                .1
+                .bounds()
+                .unwrap();
+            let bar = tree.nodes.iter().find(|(_, node)| node.label() == Some("Frames read")).expect("named decoder progress");
+            let bounds = bar.1.bounds().unwrap();
+            assert!(bounds.x0 >= count.x1 && bounds.width() > 0.);
+            assert_eq!(bar.1.numeric_value(), (total != 0).then(|| done as f64 / total as f64));
+        }
+    }
 }

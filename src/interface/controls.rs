@@ -2,6 +2,7 @@
 //! AniCraft's rows wrap and its dock can get very narrow. Allocate in the host
 //! layout, then give Craft that rectangle for painting, input and accessibility.
 use crate::theme::{T, Type, font};
+use craft::behavior::Proposal;
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props, Show};
@@ -20,6 +21,8 @@ pub trait EditorUi {
     fn choose<V: PartialEq>(&mut self, current: &mut V, value: V, text: impl Into<WidgetText>) -> Response;
     fn check(&mut self, on: &mut bool, text: impl Into<WidgetText>) -> Response;
     fn rule(&mut self) -> Response;
+    /// A menu row that opens a submenu: Craft's submenu row, the egui menu stack's open/close and arrow-key handling.
+    fn submenu(&mut self, text: impl Into<WidgetText>, body: impl FnOnce(&mut Ui)) -> Response;
 }
 
 impl EditorUi for Ui {
@@ -64,15 +67,28 @@ impl EditorUi for Ui {
         } else {
             // Bound the label when measuring an auto-sized popup. Giving the
             // label the whole viewport would make a short menu as wide as it.
-            let width = self.painter().layout_no_wrap(label.clone(), font(Type::Body), T.text).size().x
+            // Craft's box and its gap to the label come from the interface sizes, not egui's icon spacing: bound
+            // the room by what Craft lays out for the same check, or the widest check of a menu wraps its label
+            // below the row. A leaf's measure is the box alone (its label step does not measure), so the row is
+            // the box, the scope's inline gap (Craft's label gap beside a check) and the label in its Body role.
+            let gap = craft::ui::style::StyleCx::of_env(self.ctx(), &craft::ui::runtime::env::Env::of(self)).control().gap;
+            let craft = Checkbox::new(Bind::given(was)).measure_in(self, Proposal::Ideal).x
+                + gap
+                + Text::new(label.clone()).measure_in(self, Proposal::Ideal).x;
+            let width = (self.painter().layout_no_wrap(label.clone(), font(Type::Body), T.text).size().x
                 + self.spacing().icon_width
-                + self.spacing().icon_spacing;
+                + self.spacing().icon_spacing)
+                .max(craft);
             let height = self.spacing().interact_size.y;
-            self.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_min_height(height);
-                check.label(label.clone()).show(ui)
-            })
-            .inner
+            // The menu takes exactly the row in every pass, whatever the Craft check claims inside it: in egui's
+            // sizing pass the row is not justified to the menu's width and the check stood 36.5 pt there (28 laid
+            // out), so the ruler onion menu (eight checks) was measured 68 pt taller than it lays out and its first
+            // frame was placed off. `show` keeps Craft's label step, which paints the label (`show_at` does not).
+            let (_, rect) = self.allocate_space(egui::vec2(width, height));
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            let mut row = self.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+            row.set_min_height(height);
+            check.label(label.clone()).show(&mut row)
         }
         .response;
         let edge = self.visuals().widgets.inactive.bg_stroke;
@@ -92,6 +108,10 @@ impl EditorUi for Ui {
         response
     }
 
+    fn submenu(&mut self, text: impl Into<WidgetText>, body: impl FnOnce(&mut Ui)) -> Response {
+        submenu(self, text.into(), body)
+    }
+
     fn rule(&mut self) -> Response {
         let horizontal = self.layout().is_horizontal();
         let room = if self.is_sizing_pass() { Vec2::ZERO } else { self.available_size_before_wrap() };
@@ -100,6 +120,44 @@ impl EditorUi for Ui {
         let (id, rect) = self.allocate_space(size);
         divider.id(id).show_at(self, rect)
     }
+}
+
+/// Draw the palette’s radio outline inside Craft’s well. A centred stroke clips at the edge and doubles the ring in light and
+/// high contrast. Preferences also needs a visible outline in graphite.
+pub fn radio<V: craft::behavior::Value>(ui: &mut Ui, radio: craft::ui::choice::Radio<V>) -> Response {
+    use craft::ui::contract::Show as _;
+    let response = radio.show(ui);
+    if craft::ui::runtime::measure::active(ui.ctx()) {
+        return response;
+    }
+    let widgets = &ui.visuals().widgets;
+    let mut edge = if response.hovered() { widgets.hovered.bg_stroke } else { widgets.inactive.bg_stroke };
+    // A radio disabled through Craft's prop draws in an enabled ui, which egui would have faded for it.
+    if !response.enabled() && ui.is_enabled() {
+        edge.color = edge.color.gamma_multiply(ui.visuals().disabled_alpha());
+    }
+    if edge.width > 0. && edge.color.a() > 0 {
+        // The response is Craft's box (its measure is the icon square; the label's hit area is the label step's).
+        let side = response.rect.width();
+        let square = egui::Rect::from_center_size(response.rect.center(), Vec2::splat(side));
+        ui.painter().rect_stroke(square, egui::CornerRadius::from(side / 2.0), edge, egui::StrokeKind::Inside);
+    }
+    response
+}
+
+/// Keep the surrounding form’s spacing for radio labels and notes. Craft’s default row gap pulls notes 4 pt left and changes
+/// where the group wraps. The group remains a single Tab stop.
+pub fn radio_group<T: craft::behavior::Value + 'static, R>(
+    ui: &mut Ui,
+    group: craft::ui::choice::RadioGroup<'_, T>,
+    mut add: impl FnMut(&mut Ui) -> R,
+) -> craft::ui::contract::Inner<craft::ui::contract::EditResponse<T>, R> {
+    use craft::ui::contract::ShowContainer as _;
+    let host = ui.spacing().item_spacing;
+    group.show(ui, |ui, _| {
+        ui.spacing_mut().item_spacing = host;
+        add(ui)
+    })
 }
 
 /// Resolve existing typography roles, including font overrides and coloured
@@ -126,13 +184,33 @@ pub fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
         })
         .collect();
     let (id, rect) = ui.allocate_space(galley.size());
+    unexposed_while_sizing(ui, rect, id);
     let how = if mode == TextWrapMode::Truncate { Elide::End } else { Elide::Off };
     let response = Text::spans(&runs).id(id).elide(how).show_at(ui, rect);
+    if response.id != id {
+        unexposed_while_sizing(ui, rect, response.id);
+    }
     // A label exposes its text as the value. Reserve the accessible name
     // for the control it describes and for explicit Named::named overrides.
     ui.ctx().accesskit_node_builder(response.id, |node| node.clear_label());
     response
 }
+
+/// Craft registers nothing for a control laid out in egui's sizing pass, the invisible first pass of a new window or
+/// popup (ui-contract run.rs: "no id registration, sensing or memory writes"). A node written for its id after that
+/// (a picker's role and value, a menu row's shortcut, the caption's cleared name or a caller's `Named::set_name`)
+/// would then be made there: a node with a name and no bounds that takes no action, which a lookup by name finds
+/// before the window shows the control (Stagger Frames' Padding picker). Register the id as egui registers its own
+/// widgets in that pass, invisible, so those writes are dropped for it as they are for egui's. Nothing changes in a
+/// pass that shows the control.
+fn unexposed_while_sizing(ui: &Ui, rect: egui::Rect, id: egui::Id) {
+    if ui.is_sizing_pass() && !ui.is_visible() {
+        let _ = ui.interact(rect, id, egui::Sense::hover());
+    }
+}
+
+/// Craft's `space.pad.regular` at the compact density: the horizontal inset of a menu row's content.
+const MENU_ROW_INSET: f32 = 8.;
 
 pub struct Action {
     label: WidgetText,
@@ -142,14 +220,20 @@ pub struct Action {
     key: Option<WidgetText>,
     small: bool,
     format_mark: bool,
+    check: Option<bool>,
 }
 
 impl Action {
     pub fn new(label: impl Into<WidgetText>) -> Self {
-        Self { label: label.into(), selected: None, fill: None, minimum: Vec2::ZERO, key: None, small: false, format_mark: false }
+        Self { label: label.into(), selected: None, fill: None, minimum: Vec2::ZERO, key: None, small: false, format_mark: false, check: None }
     }
     pub fn choice(selected: bool, label: impl Into<WidgetText>) -> Self {
         Self { selected: Some(selected), ..Self::new(label) }
+    }
+    /// A menu row with a check mark (Craft's mark column) for `on`: exposed as a checked menu item with its plain
+    /// label, where production draws a literal "✔ " prefix (menus::check_item).
+    pub fn menu_check(on: bool, label: impl Into<WidgetText>) -> Self {
+        Self { check: Some(on), ..Self::new(label) }
     }
     pub fn min_size(mut self, size: Vec2) -> Self {
         self.minimum = size;
@@ -183,28 +267,82 @@ impl Widget for Action {
         if in_menu && !menu {
             pad.x = pad.x.max(ui.spacing().item_spacing.x);
         }
-        let available = (ui.available_width() - 2. * pad.x).max(1.);
-        let text = self.label.into_galley(ui, Some(TextWrapMode::Extend), available, if self.small { TextStyle::Small } else { TextStyle::Button });
-        let mut size = text.size() + 2. * pad;
-        // A compact floating header reserves space for its menu. Give Craft
-        // the bounded face so it elides the text and keeps the full name.
-        if !menu && ui.wrap_mode() == TextWrapMode::Truncate {
-            size.x = size.x.min(ui.available_width());
+        // A Craft menu row insets its label by the menu's own padding, not egui's
+        // (which menus cut to a couple of pixels). Allocate for that inset, or the
+        // widest row of a popup is narrower than its label and Craft elides it.
+        if menu {
+            pad.x = pad.x.max(MENU_ROW_INSET);
         }
+        let available = (ui.available_width() - 2. * pad.x).max(1.);
+        let tinted_label = self.fill.is_some() && matches!(self.label, WidgetText::RichText(_));
+        let text = self.label.into_galley(ui, Some(TextWrapMode::Extend), available, if self.small { TextStyle::Small } else { TextStyle::Button });
+        let mono = text.job.sections.first().is_some_and(|run| run.format.font_id.family == egui::FontFamily::Monospace);
+        let mut size = text.size() + 2. * pad;
         if !self.small {
             size.y = size.y.max(ui.spacing().interact_size.y);
         }
-        if let Some(k) = &self.key
-            && !k.text().is_empty()
-        {
-            size.x += ui.painter().layout_no_wrap(k.text().to_owned(), font(Type::Key), T.text_faint).size().x + ui.spacing().item_spacing.x;
+        // A Craft button pads its sides by its own metrics (the control padding, at least its corner round plus the
+        // inline gap: 11 pt at the interface's sizes), not by egui's button_padding. In a rect measured with egui's
+        // padding it elides a short label ("More" -> "M…", "Duplicate Sym…"), so allocate at least the width Craft
+        // measures for the same face. The height stays the host's: rows keep production's pitch.
+        if !menu {
+            let measured = match self.selected {
+                Some(selected) => ToggleButton::new(label.clone(), Bind::given(selected)).measure_in(ui, Proposal::Ideal),
+                None => face(&label, in_menu, self.fill, self.small).measure_in(ui, Proposal::Ideal),
+            };
+            size.x = size.x.max(measured.x);
         }
-        let (id, rect) = ui.allocate_space(size.max(self.minimum));
-        let response = if menu {
-            let mut row = MenuItem::new(craft::keymap::mnemonic::literal(&label)).id(id).no_icon(true);
-            if let Some(selected) = self.selected {
-                row = row.entry_checked(selected);
+        // A compact floating header reserves space for its menu. Give Craft the bounded face so it elides the text and
+        // keeps the full name. After the measured width, which would widen the face past the header again.
+        if !menu && ui.wrap_mode() == TextWrapMode::Truncate {
+            size.x = size.x.min(ui.available_width());
+        }
+        let key = match &self.key {
+            Some(k) if !k.text().is_empty() => {
+                ui.painter().layout_no_wrap(k.text().to_owned(), font(Type::Key), T.text_faint).size().x + ui.spacing().item_spacing.x
             }
+            _ => 0.,
+        };
+        size.x += key;
+        // A choice row in a menu is a check row whether it is chosen or not: a check row reserves Craft's mark column
+        // either way, so the captions of a choice list (a Picker's) start at one x and do not move with the selection,
+        // and every option exposes its checked state. (An entry checked on at a level without values, as an
+        // egui-hosted menu's is, took the column only on the chosen row: ui-widgets menu/item.rs `mark`.)
+        let mark = self.check.or(self.selected);
+        // A checked row takes Craft's mark column: allocate the row Craft measures, or its label is elided. The key
+        // column is painted past the Craft row's own measure (which has no shortcut), so it is added to it.
+        if menu && let Some(on) = mark {
+            let mut row = MenuItem::new(craft::keymap::mnemonic::literal(&label)).no_icon(true).check(on);
+            size.x = size.x.max(row.measure_in(ui, Proposal::Ideal).x + key);
+        }
+        let row = menu.then(|| {
+            let mut row = MenuItem::new(craft::keymap::mnemonic::literal(&label)).no_icon(true);
+            if let Some(on) = mark {
+                row = row.check(on);
+            }
+            if mono {
+                // Let the menu place the data after its check column. The plain name still
+                // drives mnemonics, the accessibility tree and activation.
+                use craft::ui::list::ThumbAspect;
+                use craft::ui::primitives::{DocText, FacePaint};
+                let style = &text.job.sections[0].format;
+                let height = text.size().y;
+                let aspect = ThumbAspect::from_ratio(text.size().x / height);
+                let key = egui::Id::unique((&label, &style.font_id, style.color)).value();
+                let run = DocRun::new(label.clone(), FontRef::monospace(), style.font_id.size, style.color.into());
+                let sample = FacePaint::new(key, move |cx, mut slot| {
+                    slot.min.y = slot.center().y - height * 0.5;
+                    cx.with_draw(|draw| draw.doc(slot, &DocText::new(std::slice::from_ref(&run)).elide()));
+                });
+                row = row.sample(aspect, sample).sample_only();
+                size.x = size.x.max(row.measure_in(ui, Proposal::Ideal).x);
+            }
+            row
+        });
+        let (id, rect) = ui.allocate_space(size.max(self.minimum));
+        unexposed_while_sizing(ui, rect, id);
+        let response = if let Some(row) = row {
+            let row = row.id(id);
             // AniCraft manages the focused item of an egui menu (F10, Alt and
             // mnemonics), so activation need not come from a Craft menu level.
             let focused = ui.memory(|m| m.has_focus(id));
@@ -228,9 +366,10 @@ impl Widget for Action {
             response
         } else if let Some(selected) = self.selected {
             let toggle = ToggleButton::new(label, Bind::given(selected)).id(id);
-            if self.format_mark {
+            let response = if self.format_mark || mono {
                 // The mark demonstrates its style. Craft keeps the name, face, input and focus.
                 // Reuse the measured run for the ink so italic and underline survive.
+                // This resting outline is the toggle's only edge (no frame_edge too, or it is painted twice).
                 let response = toggle.painted("").show_at(ui, rect).edit.response;
                 let edge = ui.visuals().widgets.inactive.bg_stroke;
                 if selected && !edge.is_empty() && !response.hovered() && !response.has_focus() {
@@ -239,27 +378,111 @@ impl Widget for Action {
                 ui.painter().with_clip_rect(rect).galley(rect.center() - text.size() * 0.5, text, T.text);
                 response
             } else {
-                toggle.show_at(ui, rect).edit.response
-            }
+                let response = toggle.show_at(ui, rect).edit.response;
+                frame_edge(ui, &response, rect, Some(selected));
+                response
+            };
+            with_secondary_click(ui, response)
         } else {
-            let mut button = Button::new(label).id(id);
-            if in_menu {
-                button = button.variant(craft::theme::Variant::GHOST);
-            }
-            if let Some(fill) = self.fill {
-                button = button.tint(craft::theme::Rgba(fill.to_srgba_unmultiplied()));
-            }
-            if self.small {
-                button = button.size(craft::theme::ControlSize::Sm);
-            }
-            button.show_at(ui, rect).response
+            let button = face(&label, in_menu, self.fill, self.small).id(id);
+            let response = if mono || tinted_label {
+                let response = button.painted("").show_at(ui, rect).response;
+                ui.painter().with_clip_rect(rect).galley(rect.center() - text.size() * 0.5, text, T.text);
+                response
+            } else {
+                button.show_at(ui, rect).response
+            };
+            frame_edge(ui, &response, rect, None);
+            with_secondary_click(ui, response)
         };
+        if response.id != id {
+            unexposed_while_sizing(ui, rect, response.id);
+        }
         // A keyboard choice or command has no pointer release to dismiss the list.
         if in_menu && response.clicked() && ui.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("anicraft_picker"))) == Some(ui.layer_id().id) {
             ui.close();
         }
         response
     }
+}
+
+/// Restore the editor’s light and high-contrast button borders on flat Craft faces.
+fn frame_edge(ui: &Ui, response: &Response, rect: egui::Rect, selected: Option<bool>) {
+    if response.is_pointer_button_down_on() || response.has_focus() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    let widgets = &ui.visuals().widgets;
+    let hovered = response.hovered() || response.highlighted();
+    if selected == Some(false) && !hovered {
+        return;
+    }
+    let stroke = if hovered { widgets.hovered.bg_stroke } else { widgets.inactive.bg_stroke };
+    if stroke.width > 0. && stroke.color.a() > 0 {
+        ui.painter().rect_stroke(rect, widgets.inactive.corner_radius, stroke, egui::StrokeKind::Inside);
+    }
+}
+
+/// The Craft button an [`Action`] shows outside a menu row: ghost inside a menu, tinted by a fill, small on request.
+/// One constructor for both the measure and the show, so the allocated width is the painted face's.
+fn face(label: &str, in_menu: bool, fill: Option<Color32>, small: bool) -> Button<'static> {
+    let mut button = Button::new(label.to_owned());
+    if in_menu {
+        button = button.variant(craft::theme::Variant::GHOST);
+    }
+    if let Some(fill) = fill {
+        button = button.tint(craft::theme::Rgba(fill.to_srgba_unmultiplied()));
+    }
+    if small {
+        button = button.size(craft::theme::ControlSize::Sm);
+    }
+    button
+}
+
+/// Craft's Button and ToggleButton sense a primary click and focus only (no `Sense::CONTEXT_CLICK`),
+/// so a right-click on a command chip never reaches `Response::context_menu` or `secondary_clicked`.
+/// The pointer button is still egui input, so report it for the widget under the pointer.
+fn with_secondary_click(ui: &Ui, mut response: Response) -> Response {
+    if ui.rect_contains_pointer(response.rect) && response.enabled() && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)) {
+        response.flags.insert(egui::response::Flags::CLICKED);
+    }
+    response
+}
+
+/// Where a press menu hangs from its opener, as production's egui menus hang: from the opener's start edge when the
+/// menu fits there, else from its end edge (egui's `Popup::menu` tries BOTTOM_START, then BOTTOM_END). A Craft `Menu`
+/// keeps the start edge and slides inside the window instead, so a menu opened near the window's right edge sat
+/// against that edge, off its opener (Library options, Swap…; differences.md menu-placement). The menu's width is the
+/// one it showed at in the last pass ([`hung`]).
+pub fn hang<'a>(menu: craft::ui::menu::Menu<'a>, ui: &Ui, opener: &Response) -> craft::ui::menu::Menu<'a> {
+    if hangs_from_end(ui, opener, ui.data(|d| d.get_temp::<f32>(hang_key(opener)))) { menu.align(craft::behavior::overlay::Align::End) } else { menu }
+}
+
+/// Remember the measured width for [`hang`] so a press menu stays attached to its opener on subsequent frames.
+pub fn hung(ui: &Ui, opener: &Response, menu: &Response) {
+    if !menu.rect.is_positive() {
+        return;
+    }
+    let key = hang_key(opener);
+    let width = menu.rect.width();
+    let placed = hangs_from_end(ui, opener, ui.data(|d| d.get_temp::<f32>(key)));
+    ui.data_mut(|d| d.insert_temp(key, width));
+    if placed != hangs_from_end(ui, opener, Some(width)) {
+        ui.ctx().request_discard("a press menu's placement"); // i18n-exempt: egui debug reason
+    }
+}
+
+/// Whether a menu `width` wide hangs from the end edge of `opener`: it does not fit from the start edge and does from
+/// the end. With no width known the menu keeps Craft's start edge.
+fn hangs_from_end(ui: &Ui, opener: &Response, width: Option<f32>) -> bool {
+    let Some(width) = width else { return false };
+    let room = ui.ctx().content_rect();
+    let fits_start = opener.rect.left() + width <= room.right() + 0.5;
+    let fits_end = opener.rect.right() - width >= room.left() - 0.5;
+    !fits_start && fits_end
+}
+
+fn hang_key(opener: &Response) -> egui::Id {
+    opener.id.with("anicraft.menu.hang")
 }
 
 /// Inspector pickers can contain commands, live previews and filter fields as
@@ -298,21 +521,36 @@ impl Picker {
         let list = id.with("popup");
         let value = self.value.text().to_owned();
         let mut width = self.width.unwrap_or(ui.spacing().combo_width);
-        if !self.truncate {
-            let text = self.value.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Button);
-            width = width.max(text.size().x + ui.spacing().icon_width + ui.spacing().icon_spacing + 2. * ui.spacing().button_padding.x);
-        }
-        let size = egui::vec2(width, ui.spacing().interact_size.y);
-        let (_, rect) = ui.allocate_space(size);
-        let response = Button::new(value.clone())
-            .id(id)
+        let mut face = Button::new(value.clone())
             .frame(craft::ui::buttons::ButtonFrame::Dropdown)
             .align(craft::ui::primitives::HAlign::Start)
             .trailing_icon(craft::behavior::IconId::new("chevron_down"))
             .popup(craft::ui::contract::PopupKind::Listbox)
-            .expanded(egui::Popup::is_id_open(ui.ctx(), list))
-            .show_at(ui, rect)
-            .response;
+            .expanded(egui::Popup::is_id_open(ui.ctx(), list));
+        if !self.truncate {
+            let text = self.value.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Button);
+            width = width.max(text.size().x + ui.spacing().icon_width + ui.spacing().icon_spacing + 2. * ui.spacing().button_padding.x);
+            // Craft's dropdown face pads its sides and sets off its chevron by the interface sizes, not egui's
+            // icon spacing: a picker that shows its whole value is at least as wide as Craft measures that face.
+            // In a narrow form keep the field beside its label if just the inset
+            // would force a second row. Still measure the whole value and chevron.
+            let room = ui.available_size_before_wrap().x;
+            let ideal = face.measure_in(ui, Proposal::Ideal).x;
+            let need = if self.width.is_some() && width <= room && ideal > room {
+                face = face.tight();
+                face.measure_in(ui, Proposal::Ideal).x
+            } else {
+                ideal
+            };
+            width = width.max(need);
+        }
+        let size = egui::vec2(width, ui.spacing().interact_size.y);
+        let (_, rect) = ui.allocate_space(size);
+        unexposed_while_sizing(ui, rect, id);
+        let response = face.id(id).show_at(ui, rect).response;
+        if response.id != id {
+            unexposed_while_sizing(ui, rect, response.id);
+        }
         let height = self.height.unwrap_or(ui.spacing().combo_height);
         // A pointer can open a picker without giving it host focus. Start Tab traversal from this
         // field so that the first Tab goes into the list, even when the menu bar was focused.
@@ -355,10 +593,131 @@ impl Picker {
     }
 }
 
+/// A row of a menu that opens a submenu: laid out and painted like [`Action`]'s menu rows, with Craft's submenu
+/// arrow, and its popup managed by egui's menu stack so hover, the arrow keys and Escape work as for the other rows.
+fn submenu(ui: &mut Ui, label: WidgetText, body: impl FnOnce(&mut Ui)) -> Response {
+    // Craft insets the row's label by the menu's own padding, not by egui's button padding (which menus cut to 2 pt),
+    // as for Action's menu rows: allocated with egui's, a submenu row that is the widest of its popup is narrower than
+    // its label and Craft elides it (the Filter presets popup's "Built-in Pr…", "Rename Pr…", "Delete Pre…").
+    let mut pad = ui.spacing().button_padding;
+    pad.x = pad.x.max(MENU_ROW_INSET);
+    let name = label.text().to_owned();
+    let text = label.into_galley(ui, Some(TextWrapMode::Extend), (ui.available_width() - 2. * pad.x).max(1.), TextStyle::Button);
+    let arrow = ui.spacing().icon_width + ui.spacing().item_spacing.x;
+    let mut size = text.size() + 2. * pad;
+    size.x += arrow;
+    // At least the width Craft measures for the row (its inset, label, gap and arrow column), so a label that egui's
+    // font metrics put a fraction narrower than Craft's is not elided either.
+    let item = || MenuItem::submenu(craft::keymap::mnemonic::literal(&name)).no_icon(true);
+    size.x = size.x.max(item().measure_in(ui, Proposal::Ideal).x);
+    size.y = size.y.max(ui.spacing().interact_size.y);
+    let (id, rect) = ui.allocate_space(size);
+    let backdrop = ui.painter().add(egui::Shape::Noop);
+    let output = item().id(id).show_at(ui, rect);
+    let response = output.response;
+    let popup = egui::containers::menu::SubMenu::new().show(ui, &response, body);
+    if ui.is_enabled() && (popup.is_some() || response.has_focus() || ui.rect_contains_pointer(rect)) {
+        let fill = if response.has_focus() { T.accent_dim } else { T.hover };
+        ui.painter().set(backdrop, egui::Shape::rect_filled(rect, T.rc(), fill));
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::theme::text;
+
+    #[test]
+    fn actions_keep_the_editors_font_and_ink() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.add(Action::new(text(Type::Key, "Shift+F2").color(T.text)));
+            ui.add(Action::new(text(Type::Key, "Press keys…").color(T.on_fill)).fill(T.accent));
+            ui.add(Action::new(text(Type::Body, "Save").strong().color(T.on_fill)).fill(T.accent));
+            ui.add(Action::new(text(Type::Body, "Discard").color(T.on_fill).strong()).fill(T.danger));
+            ui.choice(false, text(Type::Data, "200 %"));
+            ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::new(egui::UiKind::Menu)), |ui| {
+                ui.choice(true, text(Type::Data, "48000 Hz"));
+            });
+        });
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.expect("actions");
+        for (name, role, ink) in [
+            ("Shift+F2", Type::Key, T.text),
+            ("Press keys…", Type::Key, T.on_fill),
+            ("Save", Type::Body, T.on_fill),
+            ("Discard", Type::Body, T.on_fill),
+            ("200 %", Type::Data, T.text),
+            ("48000 Hz", Type::Data, T.text),
+        ] {
+            assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some(name) && n.supports_action(egui::accesskit::Action::Click)), "{name}");
+            let mut labels = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == name => Some(t),
+                _ => None,
+            });
+            let label = labels.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(labels.next().is_none(), "double-painted {name}");
+            let style = &label.galley.job.sections[0].format;
+            assert_eq!(style.font_id, font(role), "{name}");
+            assert_eq!(style.color, ink, "{name}");
+            assert!(!label.galley.elided, "{name}");
+        }
+    }
+
+    #[test]
+    fn controls_laid_out_in_a_sizing_pass_expose_no_node_until_they_are_shown() {
+        // A new window's first pass is egui's invisible sizing pass, where Craft registers nothing. A name given to a
+        // picker there (Stagger Frames' Padding) made a node without bounds that takes no click, and a lookup by name
+        // found it before the window showed the picker: upstream's stagger tests then clicked nothing.
+        use crate::a11y::Named as _;
+        use egui::accesskit::{Action as A, Role};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        for sizing in [true, false, true, false] {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut b = egui::UiBuilder::new();
+                if sizing {
+                    b = b.sizing_pass().invisible();
+                }
+                ui.scope_builder(b, |ui| {
+                    ui.caption("Bottom first");
+                    Picker::new("sizing_probe_padding").selected_text("None").show_ui(ui, |ui| ui.label("None")).response.set_name("Padding");
+                    ui.add(Action::new("Commit")).set_name("Commit stagger");
+                    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::new(egui::UiKind::Menu)), |ui| {
+                        ui.add(Action::new("Select All").shortcut_text("Ctrl+A"));
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            let tree = out.platform_output.accesskit_update.expect("a tree");
+            let find = |f: &dyn Fn(&egui::accesskit::Node) -> bool| tree.nodes.iter().map(|(_, n)| n).filter(|n| f(n)).cloned().collect::<Vec<_>>();
+            let padding = find(&|n| n.label() == Some("Padding"));
+            let commit = find(&|n| n.label() == Some("Commit stagger"));
+            let caption = find(&|n| n.value() == Some("Bottom first"));
+            let keyed = find(&|n| n.keyboard_shortcut().is_some());
+            if sizing {
+                assert!(
+                    padding.is_empty() && commit.is_empty() && caption.is_empty() && keyed.is_empty(),
+                    "no node before the controls are shown: {padding:?} {commit:?} {caption:?} {keyed:?}"
+                );
+                continue;
+            }
+            let [picker] = &padding[..] else { panic!("one picker named Padding: {padding:?}") };
+            assert_eq!(picker.role(), Role::ComboBox);
+            assert!(picker.bounds().is_some_and(|b| b.width() > 8. && b.height() > 8.) && picker.supports_action(A::Click), "{picker:?}");
+            let [action] = &commit[..] else { panic!("one Commit: {commit:?}") };
+            assert!(action.bounds().is_some() && action.supports_action(A::Click), "{action:?}");
+            let [text] = &caption[..] else { panic!("one caption: {caption:?}") };
+            assert_eq!((text.role(), text.label()), (Role::Label, None));
+            let [row] = &keyed[..] else { panic!("one menu row with a key: {keyed:?}") };
+            assert_eq!((row.label(), row.keyboard_shortcut()), (Some("Select All"), Some("Ctrl+A")));
+        }
+    }
 
     #[test]
     fn formatting_choices_keep_their_marks_on_and_off() {
@@ -397,5 +756,1496 @@ mod tests {
                 assert!((label.pos + label.galley.size() * 0.5).distance(face.center()) <= 1., "{mark}");
             }
         }
+    }
+
+    /// Hovering a menu row changes the fill and preserves the row’s ink.
+    #[test]
+    fn craft_menus_take_the_hover_highlight() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        crate::interface::before_input(&ctx, 1.0);
+        let mut seen = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let env = craft::ui::runtime::env::Env::of(ui);
+            seen = Some(env.get::<craft::ui::list::CommandHighlight>());
+        });
+        out.textures_delta.clear();
+        assert_eq!(seen, Some(craft::ui::list::CommandHighlight::Hover));
+    }
+
+    /// interface/sizes.json is AniCraft's layer over Craft's compact size set. Craft drops a file that breaks
+    /// one of its rules whole (`AppSizes::parse_or_default` logs and ignores it), so one bad value put every
+    /// Craft control back at Craft's own 24 pt height and 12 px text: an icon-only button's glyph of 18 over
+    /// the standard 16 pt icon broke `size.icon.glyph_md <= size.icon.md`.
+    #[test]
+    fn the_interface_sizes_json_is_valid() {
+        if let Err(errors) = craft::theme::AppSizes::parse(include_bytes!("sizes.json")) {
+            panic!("interface/sizes.json is ignored: {:?}", errors.0);
+        }
+    }
+
+    /// A Craft push button stands production's 28 pt target high (theme::TARGET; sizes.json `size.control.md`),
+    /// and a menu body's rows are as tall as production's menu rows (`size.row.menu`).
+    #[test]
+    fn craft_controls_stand_the_interface_control_height() {
+        use craft::ui::contract::{Show as _, ShowContainer as _, Trigger};
+        use craft::ui::menu::Menu;
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 600.));
+        let (button, rows) = (std::cell::Cell::new(egui::Rect::NOTHING), std::cell::RefCell::new(Vec::new()));
+        let mut t = 0.0;
+        let mut pass = |events: Vec<egui::Event>| {
+            t += 0.1;
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let opener = Button::new("Open").show(ui).response;
+                button.set(opener.rect);
+                let _ = Menu::new("Sizes".to_owned()).opened_by(&opener, Trigger::Press).show(ui, |ui, _| {
+                    rows.borrow_mut().clear();
+                    for row in ["First row", "Second row"] {
+                        rows.borrow_mut().push(MenuItem::new(row.to_owned()).show(ui).response.rect);
+                    }
+                });
+            });
+            out.textures_delta.clear();
+        };
+        pass(Vec::new());
+        pass(Vec::new());
+        assert!((button.get().height() - crate::theme::TARGET).abs() < 0.01, "a Craft button is {} high", button.get().height());
+        let at = button.get().center();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        pass(vec![egui::Event::PointerMoved(at), press(true)]);
+        pass(vec![press(false)]);
+        pass(Vec::new());
+        let rows = rows.borrow();
+        assert_eq!(rows.len(), 2, "the menu opened");
+        for row in rows.iter() {
+            assert!((row.height() - 28.0).abs() < 0.01, "a Craft menu row is {} high", row.height());
+        }
+    }
+
+    /// A short menu should size to its widest row.
+    #[test]
+    fn a_craft_menu_is_as_wide_as_its_rows() {
+        use craft::ui::contract::{Show as _, ShowContainer as _, Trigger};
+        use craft::ui::menu::Menu;
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 600.));
+        let labels = ["Select Unused Items", "Delete Unused Items…", "Expand All Folders", "Collapse All Folders"];
+        let (button, rows) = (std::cell::Cell::new(egui::Rect::NOTHING), std::cell::RefCell::new(Vec::new()));
+        let mut shapes = Vec::new();
+        let mut t = 0.0;
+        let mut pass = |events: Vec<egui::Event>| {
+            t += 0.1;
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let opener = Button::new("Options").show(ui).response;
+                button.set(opener.rect);
+                let _ = Menu::new("Library options".to_owned()).opened_by(&opener, Trigger::Press).show(ui, |ui, _| {
+                    rows.borrow_mut().clear();
+                    for row in labels {
+                        rows.borrow_mut().push(MenuItem::new(row.to_owned()).show(ui).response.rect);
+                    }
+                });
+            });
+            out.textures_delta.clear();
+            shapes = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+        };
+        pass(Vec::new());
+        pass(Vec::new());
+        let at = button.get().center();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        pass(vec![egui::Event::PointerMoved(at), press(true)]);
+        pass(vec![press(false)]);
+        pass(Vec::new());
+        let rows = rows.borrow().clone();
+        assert_eq!(rows.len(), labels.len(), "the menu opened");
+        let mut painted = Vec::new();
+        while let Some(shape) = shapes.pop() {
+            match shape {
+                egui::Shape::Vec(inner) => shapes.extend(inner),
+                egui::Shape::Text(t) => painted.push((t.galley.text().to_owned(), t.galley.elided)),
+                _ => {}
+            }
+        }
+        for label in labels {
+            assert!(painted.iter().any(|(text, elided)| text == label && !elided), "menu row {label:?} painted {painted:?}");
+        }
+        for row in &rows {
+            assert!(
+                row.width() < 192.0 - 0.5,
+                "a Craft menu row is {} wide: the menu took Craft's 192 pt popup floor, not its rows' width",
+                row.width()
+            );
+        }
+    }
+
+    /// Align the popup to its opener and keep it on screen when the right edge is close.
+    #[test]
+    fn a_press_menu_hangs_from_the_end_of_an_opener_it_does_not_fit_from_the_start_of() {
+        use craft::ui::contract::{ShowContainer as _, Trigger};
+        use craft::ui::menu::Menu;
+        let labels = ["Select Unused Items", "Delete Unused Items…", "Expand All Folders", "Collapse All Folders"];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 600.));
+        let openers = [
+            ("start", egui::Rect::from_min_size(egui::pos2(100., 20.), egui::vec2(60., 28.))),
+            ("end", egui::Rect::from_min_size(egui::pos2(780., 20.), egui::vec2(60., 28.))),
+        ];
+        for (place, opener) in openers {
+            let ctx = egui::Context::default();
+            crate::interface::install(&ctx);
+            crate::theme::apply(&ctx);
+            let rows = std::cell::RefCell::new(Vec::new());
+            let mut seen = Vec::new();
+            let mut completed = Vec::new();
+            let mut t = 0.0;
+            let mut pass = |events: Vec<egui::Event>| {
+                t += 0.1;
+                crate::interface::before_input(&ctx, 1.0);
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+                let mut menu_rect = egui::Rect::NOTHING;
+                rows.borrow_mut().clear();
+                let mut out = ctx.run_ui(input, |ui| {
+                    let more = Button::new("More").show_at(ui, opener).response;
+                    let menu = crate::interface::hang(Menu::new("Library options".to_owned()).opened_by(&more, Trigger::Press), ui, &more);
+                    let shown = menu.show(ui, |ui, _| {
+                        let mut placed = Vec::new();
+                        for row in labels {
+                            placed.push(MenuItem::new(row.to_owned()).show(ui).response.rect);
+                        }
+                        *rows.borrow_mut() = placed;
+                    });
+                    menu_rect = shown.output.response.rect;
+                    crate::interface::hung(ui, &more, &shown.output.response);
+                });
+                out.textures_delta.clear();
+                completed.push(out.platform_output.num_completed_passes);
+                let mut shapes = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+                let mut painted = false;
+                while let Some(shape) = shapes.pop() {
+                    match shape {
+                        egui::Shape::Vec(inner) => shapes.extend(inner),
+                        egui::Shape::Text(t) => painted |= t.galley.text() == labels[0],
+                        _ => {}
+                    }
+                }
+                if painted {
+                    seen.push(rows.borrow().clone());
+                }
+            };
+            pass(Vec::new());
+            pass(Vec::new());
+            let at = opener.center();
+            let press =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            pass(vec![egui::Event::PointerMoved(at), press(true)]);
+            pass(vec![press(false)]);
+            pass(Vec::new());
+            pass(Vec::new());
+            assert!(!seen.is_empty(), "the {place} menu opened and painted its rows");
+            // Only the pass that opens the menu may be redone: a menu that stays open is placed once per frame.
+            assert!(completed[3..].iter().all(|n| *n == 1), "{place}: ui passes per frame {completed:?} (a pass after the opening one was redone)");
+            for (i, rows) in seen.iter().enumerate() {
+                let (left, right) = rows.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, r), row| (l.min(row.left()), r.max(row.right())));
+                if place == "start" {
+                    let start = opener.left();
+                    assert!(left >= start - 0.5 && left <= start + 10., "painted pass {i}: rows start at {left}, not at the opener's start {start}");
+                } else {
+                    let end = opener.right();
+                    assert!(right <= end + 0.5 && right >= end - 10., "painted pass {i}: rows end at {right}, not at the opener's end {end}");
+                }
+            }
+        }
+    }
+
+    /// A value menu marks the selected entry with the selection fill.
+    #[test]
+    fn a_value_menu_marks_its_current_entry_with_the_selection_fill() {
+        use craft::ui::contract::{Entry, Trigger};
+        use craft::ui::menu::Menu;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 600.));
+        let opener = egui::Rect::from_min_size(egui::pos2(100., 20.), egui::vec2(80., 28.));
+        let names = ["Ball copy", "Characters/Ball", "Star"];
+        let mut t = 0.0;
+        let mut pass = |events: Vec<egui::Event>| {
+            t += 0.1;
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let swap = Button::new("Swap…").show_at(ui, opener).response;
+                let entries: Vec<Entry<u32>> =
+                    names.iter().enumerate().map(|(i, name)| Entry::new(i as u32, (*name).to_owned()).checked(i == 1)).collect();
+                let _ = Menu::new("Swap Symbol".to_owned()).values().opened_by(&swap, Trigger::Press).pick(ui, &entries);
+            });
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        pass(Vec::new());
+        pass(Vec::new());
+        let at = opener.center();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        pass(vec![egui::Event::PointerMoved(at), press(true)]);
+        pass(vec![press(false)]);
+        let nodes = pass(Vec::new());
+        let row = |name: &str| nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some(name)).cloned();
+        let current = row("Characters/Ball").expect("the menu is open with its entries");
+        assert_eq!(current.role(), egui::accesskit::Role::MenuItem, "the current entry is a menu item, not a radio item");
+        assert_eq!(current.is_selected(), Some(true), "the current entry is selected");
+        for name in ["Ball copy", "Star"] {
+            let other = row(name).unwrap_or_else(|| panic!("{name} shows"));
+            assert_eq!(other.role(), egui::accesskit::Role::MenuItem, "{name} is a menu item");
+            assert_ne!(other.is_selected(), Some(true), "{name} is not the current entry");
+        }
+    }
+
+    /// Include Craft’s corner and content insets so the widest menu label fits.
+    #[test]
+    fn an_action_paints_its_whole_label_at_the_interface_sizes() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 300.));
+        for label in ["More", "Duplicate Symbol", "Onion 2", "Clear"] {
+            type Case<'a> = (&'a str, &'a dyn Fn(&mut Ui) -> Response, &'a dyn Fn(&mut Ui) -> f32);
+            let kinds: [Case<'_>; 3] = [
+                ("action", &|ui| ui.horizontal(|ui| ui.action(label)).inner, &|ui| face(label, false, None, false).measure_in(ui, Proposal::Ideal).x),
+                ("choice", &|ui| ui.choice(false, label), &|ui| {
+                    ToggleButton::new(label.to_owned(), Bind::given(false)).measure_in(ui, Proposal::Ideal).x
+                }),
+                ("small action", &|ui| ui.horizontal(|ui| ui.compact_action(label)).inner, &|ui| {
+                    face(label, false, None, true).measure_in(ui, Proposal::Ideal).x
+                }),
+            ];
+            for (kind, add, measure) in kinds {
+                let (mut rect, mut craft) = (egui::Rect::NOTHING, 0.0);
+                let mut shapes = Vec::new();
+                for pass in 0..2 {
+                    crate::interface::before_input(&ctx, 1.0);
+                    let input = egui::RawInput { screen_rect: Some(screen), time: Some(pass as f64 * 0.1), ..Default::default() };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        rect = add(ui).rect;
+                        craft = measure(ui);
+                    });
+                    out.textures_delta.clear();
+                    shapes = out.shapes.into_iter().map(|s| s.shape).collect();
+                }
+                let mut painted = Vec::new();
+                while let Some(shape) = shapes.pop() {
+                    match shape {
+                        egui::Shape::Vec(inner) => shapes.extend(inner),
+                        egui::Shape::Text(t) => painted.push((t.galley.text().to_owned(), t.galley.elided)),
+                        _ => {}
+                    }
+                }
+                assert!(painted.iter().any(|(text, elided)| text == label && !elided), "{kind} {label:?} painted {painted:?}");
+                assert!(rect.width() >= craft - 0.5, "{kind} {label:?} is {} wide, Craft measures {craft}", rect.width());
+            }
+        }
+    }
+
+    /// A checked menu item should fit its label without stretching to the available width.
+    #[test]
+    fn a_menu_check_paints_its_whole_label_at_the_interface_sizes() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 300.));
+        for label in ["Onion Skin", "Edit Multiple Frames", "Always Show Markers"] {
+            let mut shapes = Vec::new();
+            for pass in 0..2 {
+                crate::interface::before_input(&ctx, 1.0);
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(pass as f64 * 0.1), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::new(egui::UiKind::Menu)), |ui| {
+                        assert!(egui::containers::menu::is_in_menu(ui), "the check is laid out as a menu's");
+                        let mut on = false;
+                        ui.check(&mut on, label);
+                    });
+                });
+                out.textures_delta.clear();
+                shapes = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+            }
+            let mut painted = Vec::new();
+            while let Some(shape) = shapes.pop() {
+                match shape {
+                    egui::Shape::Vec(inner) => shapes.extend(inner),
+                    egui::Shape::Text(t) => painted.push((t.galley.text().to_owned(), t.galley.elided, t.galley.rows.len())),
+                    _ => {}
+                }
+            }
+            assert!(painted.iter().any(|(text, elided, _)| text == label && !elided), "menu check {label:?} painted {painted:?}");
+            // A label can wrap into a second line even when the renderer reports no elision.
+            assert!(painted.iter().any(|(text, _, rows)| text == label && *rows == 1), "menu check {label:?} wraps its label: painted {painted:?}");
+        }
+    }
+
+    /// The checkbox hit area includes its label.
+    #[test]
+    fn a_labelled_check_toggles_from_a_click_on_its_label() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 300.));
+        let label = "Show border";
+        let mut on = false;
+        let frame = |events: Vec<egui::Event>, on: &mut bool| {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut box_rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Frame::new().inner_margin(20.).show(ui, |ui| box_rect = ui.check(on, label).rect);
+            });
+            out.textures_delta.clear();
+            let mut shapes = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+            let mut text = None;
+            while let Some(shape) = shapes.pop() {
+                match shape {
+                    egui::Shape::Vec(inner) => shapes.extend(inner),
+                    egui::Shape::Text(t) if t.galley.text() == label => text = Some(t.galley.rect.translate(t.pos.to_vec2())),
+                    _ => {}
+                }
+            }
+            (box_rect, text)
+        };
+        let (_, _) = frame(vec![], &mut on);
+        let (box_rect, text) = frame(vec![], &mut on);
+        let text = text.unwrap_or_else(|| panic!("the check paints its label {label:?}"));
+        // The middle of the painted label: clear of the box (16 pt at the row's start) and of the gap beside it.
+        let at = text.center();
+        assert!(at.x > box_rect.left() + 16. + 4., "the probe point {at:?} on the label {text:?} is clear of the box (response {box_rect:?})");
+        let click = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (round, want) in [(1, true), (2, false)] {
+            frame(vec![egui::Event::PointerMoved(at)], &mut on);
+            frame(vec![click(at, true)], &mut on);
+            frame(vec![click(at, false)], &mut on);
+            frame(vec![], &mut on);
+            assert_eq!(on, want, "click {round} on the label {text:?} at {at:?} (box {box_rect:?}) toggles the check");
+        }
+    }
+
+    /// A menu checkbox must measure at the same height it occupies on screen.
+    #[test]
+    fn a_menu_check_is_as_tall_in_the_sizing_pass_as_laid_out() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 940.));
+        for label in ["Onion Skin (F)", "Edit Multiple Frames", "Fade by Distance"] {
+            for sizing in [true, false, true, false] {
+                let (mut row, mut scope, mut target) = (0.0, 0.0, 0.0);
+                crate::interface::before_input(&ctx, 1.0);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    // A menu's column as egui's popup menu lays it out: justified, at least as wide as its rows (the
+                    // sizing pass drops the justify).
+                    let column = egui::Rect::from_min_size(egui::pos2(20., 20.), egui::vec2(260., 600.));
+                    let mut b = egui::UiBuilder::new()
+                        .ui_stack_info(egui::UiStackInfo::new(egui::UiKind::Menu))
+                        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+                        .max_rect(column);
+                    if sizing {
+                        b = b.sizing_pass();
+                    }
+                    scope = ui
+                        .scope_builder(b, |ui| {
+                            target = ui.spacing().interact_size.y;
+                            let mut on = false;
+                            row = ui.check(&mut on, label).rect.height();
+                        })
+                        .response
+                        .rect
+                        .height();
+                });
+                out.textures_delta.clear();
+                let pass = if sizing { "sizing pass" } else { "laid out" };
+                assert!((scope - target).abs() < 0.01, "menu check {label:?} takes {scope} {pass}, not {target}");
+                if !sizing {
+                    assert!((row - target).abs() < 0.01, "menu check {label:?} is {row} high {pass}, not {target}");
+                }
+            }
+        }
+    }
+
+    /// A picker that does not truncate shows its whole value: its width covers Craft's dropdown face (side padding,
+    /// chevron and its gap at the interface sizes), not only egui's estimate, also past the width it was given.
+    #[test]
+    fn a_picker_paints_its_whole_value_at_the_interface_sizes() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 300.));
+        for value in ["Name", "Quad In", "Duplicate Symbol and Folder", "Characters/Library & row 29"] {
+            let mut shapes = Vec::new();
+            for pass in 0..2 {
+                crate::interface::before_input(&ctx, 1.0);
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(pass as f64 * 0.1), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    Picker::new("probe_picker").width(110.0).selected_text(value).show_ui(ui, |_| {});
+                });
+                out.textures_delta.clear();
+                shapes = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+            }
+            let mut painted = Vec::new();
+            while let Some(shape) = shapes.pop() {
+                match shape {
+                    egui::Shape::Vec(inner) => shapes.extend(inner),
+                    egui::Shape::Text(t) => painted.push((t.galley.text().to_owned(), t.galley.elided)),
+                    _ => {}
+                }
+            }
+            assert!(painted.iter().any(|(text, elided)| text == value && !elided), "picker {value:?} painted {painted:?}");
+        }
+    }
+
+    /// A menu row (a row with a shortcut is always one) is allocated at least its label plus Craft's
+    /// inset on both sides, even where menus cut egui's padding, so Craft never elides it.
+    #[test]
+    fn a_menu_row_is_wide_enough_for_its_label_and_the_craft_inset() {
+        let ctx = egui::Context::default();
+        let label = "Copy All Filters";
+        let (mut rect, mut text) = (egui::Rect::NOTHING, 0.0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.spacing_mut().button_padding = egui::vec2(2., 0.);
+            text = ui.painter().layout_no_wrap(label.to_owned(), font(Type::Body), egui::Color32::WHITE).size().x;
+            rect = ui.add(Action::new(label).shortcut_text("F")).rect;
+        });
+        out.textures_delta.clear();
+        let key = ui_key_width(&ctx);
+        assert!(rect.width() >= text + 2. * MENU_ROW_INSET + key - 0.5, "row {} vs label {text} + inset + key {key}", rect.width());
+    }
+
+    /// Allow for the submenu arrow when its row has the widest label.
+    #[test]
+    fn a_submenu_row_that_is_the_widest_row_of_its_popup_shows_its_whole_label() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let label = "Built-in Presets";
+        let mut painted = Vec::new();
+        for t in 0..4 {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { time: Some(f64::from(t) * 0.1), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let anchor = ui.button("Presets");
+                egui::Popup::menu(&anchor).open(true).show(|ui| {
+                    ui.submenu(label, |ui| {
+                        ui.action("Sun & Moon");
+                    });
+                    ui.action("Save");
+                });
+            });
+            out.textures_delta.clear();
+            painted.clear();
+            let mut shapes: Vec<&egui::Shape> = out.shapes.iter().map(|s| &s.shape).collect();
+            while let Some(shape) = shapes.pop() {
+                if let egui::Shape::Vec(inner) = shape {
+                    shapes.extend(inner.iter());
+                } else if let egui::Shape::Text(t) = shape
+                    && t.galley.text() == label
+                {
+                    painted.push((t.galley.elided, t.galley.size().x));
+                }
+            }
+        }
+        assert!(!painted.is_empty(), "the submenu row painted its label");
+        assert!(painted.iter().all(|(elided, _)| !elided), "the submenu row's label is not elided: {painted:?}");
+    }
+
+    /// Every kind of row AniCraft puts in a menu shows its whole label when it is the widest row of a real egui menu
+    /// popup (menu style, 2 pt button padding): a plain row, a row with a shortcut, a checked and an unchecked check
+    /// row, a chosen and an unchosen choice row, and a submenu opener. 763dcf63 fixed the allocation for Action's plain
+    /// rows and d2ac2adf for submenu() (the Filter presets popup elided "Built-in Pr…"); this checks the class for
+    /// every sibling that hands Craft a MenuItem rect, reading the label galleys Craft paints.
+    #[test]
+    fn every_menu_row_kind_shows_its_whole_label_as_the_widest_row_of_its_popup() {
+        type Row = fn(&mut Ui, &str);
+        let kinds: [(&str, Row); 7] = [
+            ("action", |ui, l| {
+                ui.action(l);
+            }),
+            ("shortcut", |ui, l| {
+                ui.add(Action::new(l).shortcut_text("Ctrl+Shift+V"));
+            }),
+            ("check on", |ui, l| {
+                ui.add(Action::menu_check(true, l));
+            }),
+            ("check off", |ui, l| {
+                ui.add(Action::menu_check(false, l));
+            }),
+            ("choice on", |ui, l| {
+                ui.choice(true, l);
+            }),
+            ("choice off", |ui, l| {
+                ui.choice(false, l);
+            }),
+            ("submenu", |ui, l| {
+                ui.submenu(l, |ui| {
+                    ui.action("Sun & Moon");
+                });
+            }),
+        ];
+        let mut failures = Vec::new();
+        for (kind, row) in kinds {
+            for label in ["Built-in Presets", "Convert Layers to Symbol", "Delete Preset"] {
+                let ctx = egui::Context::default();
+                crate::interface::install(&ctx);
+                crate::theme::apply(&ctx);
+                let (mut whole, mut other) = (Vec::new(), Vec::new());
+                for t in 0..4 {
+                    crate::interface::before_input(&ctx, 1.0);
+                    let input = egui::RawInput { time: Some(f64::from(t) * 0.1), ..Default::default() };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let anchor = ui.button("Menu");
+                        egui::Popup::menu(&anchor).open(true).show(|ui| {
+                            row(ui, label);
+                            ui.action("Save");
+                        });
+                    });
+                    out.textures_delta.clear();
+                    whole.clear();
+                    other.clear();
+                    let mut shapes: Vec<&egui::Shape> = out.shapes.iter().map(|s| &s.shape).collect();
+                    while let Some(shape) = shapes.pop() {
+                        if let egui::Shape::Vec(inner) = shape {
+                            shapes.extend(inner.iter());
+                        } else if let egui::Shape::Text(t) = shape {
+                            let text = t.galley.text();
+                            if text == label {
+                                whole.push(t.galley.elided);
+                            } else if text.starts_with(&label[..4]) {
+                                other.push(text.to_owned());
+                            }
+                        }
+                    }
+                }
+                if whole.is_empty() || whole.iter().any(|elided| *elided) || !other.is_empty() {
+                    failures.push(format!("{kind} {label:?}: elided {whole:?}, other galleys {other:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "menu rows that do not show their whole label: {failures:#?}");
+    }
+
+    /// The rows of a list of choices in a menu (a Picker's list is an egui-hosted menu) set their labels at one x, as
+    /// production's selectable rows do: a chosen row's mark (an entry checked at a level without values shows a check,
+    /// ui-widgets menu/item.rs `mark`, while an unchosen one shows none) must not push its label past its siblings'.
+    #[test]
+    fn choice_rows_in_a_menu_start_their_labels_at_one_x() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let labels = ["Static Text", "Dynamic Text", "Input Text"];
+        let mut starts = Vec::new();
+        for t in 0..4 {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { time: Some(f64::from(t) * 0.1), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let anchor = ui.button("Kind");
+                egui::Popup::menu(&anchor).open(true).show(|ui| {
+                    for (i, label) in labels.iter().enumerate() {
+                        ui.choice(i == 1, *label);
+                    }
+                });
+            });
+            out.textures_delta.clear();
+            starts.clear();
+            let mut shapes: Vec<&egui::Shape> = out.shapes.iter().map(|s| &s.shape).collect();
+            while let Some(shape) = shapes.pop() {
+                if let egui::Shape::Vec(inner) = shape {
+                    shapes.extend(inner.iter());
+                } else if let egui::Shape::Text(t) = shape
+                    && labels.contains(&t.galley.text())
+                {
+                    starts.push((t.galley.text().to_owned(), t.pos.x + t.galley.rect.min.x));
+                }
+            }
+        }
+        assert_eq!(starts.len(), labels.len(), "each choice row painted its label once: {starts:?}");
+        let first = starts[0].1;
+        assert!(starts.iter().all(|(_, x)| (x - first).abs() < 0.5), "choice labels start at one x: {starts:?}");
+    }
+
+    /// Restored from the pre-rebase port (bf1669fc, lost in the rebase onto 411aee74): every option of a choice menu
+    /// is a check item that reports its state, chosen or not, and the captions do not move with the selection.
+    #[test]
+    fn choice_menu_reserves_the_mark_for_unselected_options_too() {
+        use egui::accesskit::{Role, Toggled};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let labels = ["16-bit", "24-bit", "32-bit float"];
+        for chosen in 0..labels.len() {
+            let mut starts = Vec::new();
+            let mut nodes = Vec::new();
+            for t in 0..3 {
+                crate::interface::before_input(&ctx, 1.0);
+                let input = egui::RawInput { time: Some(f64::from(t) * 0.1 + chosen as f64), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    ui.vertical(|ui| {
+                        for (i, label) in labels.iter().enumerate() {
+                            // A key column (even an empty one) makes the row a menu row outside a menu.
+                            ui.add(Action::choice(i == chosen, *label).shortcut_text(""));
+                        }
+                    });
+                });
+                out.textures_delta.clear();
+                starts.clear();
+                let mut shapes: Vec<&egui::Shape> = out.shapes.iter().map(|s| &s.shape).collect();
+                while let Some(shape) = shapes.pop() {
+                    if let egui::Shape::Vec(inner) = shape {
+                        shapes.extend(inner.iter());
+                    } else if let egui::Shape::Text(t) = shape
+                        && labels.contains(&t.galley.text())
+                    {
+                        starts.push((t.galley.text().to_owned(), t.pos.x + t.galley.rect.min.x));
+                    }
+                }
+                nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            }
+            for (i, label) in labels.iter().enumerate() {
+                let (_, node) = nodes.iter().find(|(_, n)| n.label() == Some(*label)).expect("choice menu item");
+                assert_eq!(node.role(), Role::MenuItemCheckBox, "{label} is a check item");
+                let want = if i == chosen { Toggled::True } else { Toggled::False };
+                assert_eq!(node.toggled(), Some(want), "{label} reports its state with option {chosen} chosen");
+            }
+            assert_eq!(starts.len(), labels.len(), "each option painted its whole label once: {starts:?}");
+            // The digit shapes can have different left bearings.
+            let first = starts[0].1;
+            assert!(starts.iter().all(|(_, x)| (x - first).abs() <= 2.), "captions at one x with option {chosen} chosen: {starts:?}");
+        }
+    }
+
+    /// Whether a right-click, injected as real pointer events, reaches the response of the widget `add` draws.
+    fn secondary_click_reported(add: impl Fn(&mut Ui) -> Response) -> bool {
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(400., 300.));
+        let (seen, rect, mut t) = (std::cell::Cell::new(false), std::cell::Cell::new(Rect::NOTHING), 0.0);
+        let mut frame = |events: Vec<Event>| {
+            t += 0.1;
+            let input = RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let r = add(ui);
+                rect.set(r.rect);
+                seen.set(seen.get() | r.secondary_clicked());
+            });
+            out.textures_delta.clear();
+        };
+        frame(Vec::new());
+        let at = rect.get().center();
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        frame(vec![Event::PointerMoved(at)]);
+        frame(vec![button(true)]);
+        frame(vec![button(false)]);
+        frame(Vec::new());
+        seen.get()
+    }
+
+    /// A command chip reports a right-click, so `context_menu` on it opens (the shortcut sheet's
+    /// "right-click a key to remove it" and the history step menu depend on this).
+    #[test]
+    fn an_action_reports_a_secondary_click() {
+        assert!(secondary_click_reported(|ui| ui.add(Action::new("Ctrl+Z"))), "a secondary click on an Action reaches the caller");
+    }
+
+    /// Right-clicks the centre of `target` among the widgets `add` draws, as real pointer events, and returns per
+    /// widget whether it reported a secondary click and whether it reported a primary click.
+    fn right_click(add: impl Fn(&mut Ui) -> Vec<Response>, target: usize) -> Vec<(bool, bool)> {
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(400., 300.));
+        let (rects, seen) = (std::cell::RefCell::new(Vec::new()), std::cell::RefCell::new(Vec::<(bool, bool)>::new()));
+        let mut t = 0.0;
+        let mut frame = |events: Vec<Event>| {
+            t += 0.1;
+            let input = RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let responses = add(ui);
+                let mut seen = seen.borrow_mut();
+                seen.resize(responses.len(), (false, false));
+                for (s, r) in seen.iter_mut().zip(&responses) {
+                    s.0 |= r.secondary_clicked();
+                    s.1 |= r.clicked();
+                }
+                *rects.borrow_mut() = responses.iter().map(|r| r.rect).collect();
+            });
+            out.textures_delta.clear();
+        };
+        frame(Vec::new());
+        let at = rects.borrow()[target].center();
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        frame(vec![Event::PointerMoved(at)]);
+        frame(vec![button(true)]);
+        frame(vec![button(false)]);
+        frame(Vec::new());
+        seen.into_inner()
+    }
+
+    /// A chosen chip (the History panel's steps are `ui.choice`) reports a right-click as a plain chip does.
+    #[test]
+    fn a_choice_reports_a_secondary_click() {
+        assert_eq!(right_click(|ui| vec![ui.add(Action::choice(true, "Step 2"))], 0), vec![(true, false)]);
+    }
+
+    /// A right-click never runs a chip: a history step does not jump, a key chip is not re-captured.
+    #[test]
+    fn a_secondary_click_does_not_activate_an_action() {
+        assert_eq!(right_click(|ui| vec![ui.add(Action::new("Ctrl+Z")), ui.add(Action::choice(false, "Step 3"))], 0)[0], (true, false));
+        assert_eq!(right_click(|ui| vec![ui.add(Action::new("Ctrl+Z")), ui.add(Action::choice(false, "Step 3"))], 1)[1], (true, false));
+    }
+
+    /// Only the chip under the pointer reports it, also for chips side by side in a row.
+    #[test]
+    fn only_the_action_under_the_pointer_reports_a_secondary_click() {
+        let row = |ui: &mut Ui| {
+            ui.horizontal(|ui| vec![ui.add(Action::new("Ctrl+Z")), ui.add(Action::new("Ctrl+Y")), ui.add(Action::choice(false, "Step"))]).inner
+        };
+        assert_eq!(right_click(row, 1), vec![(false, false), (true, false), (false, false)]);
+    }
+
+    /// A disabled chip reports no right-click, as egui's own disabled button reports no click.
+    #[test]
+    fn a_disabled_action_reports_no_secondary_click() {
+        assert_eq!(right_click(|ui| vec![ui.add_enabled(false, Action::new("Ctrl+Z"))], 0), vec![(false, false)]);
+        assert_eq!(right_click(|ui| vec![ui.add_enabled(false, Action::choice(true, "Step 2"))], 0), vec![(false, false)]);
+    }
+
+    /// A right-click on the clipped-off part of a chip (scrolled out of a panel) is not the chip's.
+    #[test]
+    fn a_clipped_action_reports_no_secondary_click_outside_its_visible_part() {
+        let clipped = |ui: &mut Ui| {
+            ui.set_clip_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(3., 300.)));
+            vec![ui.add(Action::new("Ctrl+Z"))]
+        };
+        assert_eq!(right_click(clipped, 0), vec![(false, false)]);
+    }
+
+    /// Check the outlines of both Preferences radios and the radios used elsewhere in the editor.
+    #[test]
+    fn a_radio_group_spaces_its_options_and_notes_as_production_did() {
+        use craft::ui::choice::{Radio, RadioGroup};
+        use craft::ui::contract::{Bind, Props as _, ShowContainer as _};
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Layout {
+            Production,
+            Bare,
+            Adapter,
+        }
+        const OPTIONS: [(u8, &str, &str); 3] = [(0, "First", "The first note"), (1, "Second", "The second note"), (2, "Third", "The third note")];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640., 480.));
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        // (the options' vertical centres, the left edge of the text painted for "Second" and for its note)
+        let run = |layout: Layout| {
+            let mut pick = 1u8;
+            let mut rects: Vec<egui::Rect> = Vec::new();
+            let mut shapes = Vec::new();
+            // A few passes: Craft settles its group's measure in the first.
+            for _ in 0..3 {
+                crate::interface::before_input(&ctx, 1.0);
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    rects.clear();
+                    egui::Frame::new().inner_margin(20.).show(ui, |ui| {
+                        let egui_indent = (ui.spacing().icon_width + ui.spacing().icon_spacing - ui.spacing().item_spacing.x).max(0.0);
+                        match layout {
+                            Layout::Production => {
+                                ui.vertical(|ui| {
+                                    for (value, name, note) in OPTIONS {
+                                        rects.push(ui.radio_value(&mut pick, value, name).rect);
+                                        crate::theme::form_note(ui, egui_indent, note);
+                                        ui.add_space(2.0);
+                                    }
+                                });
+                            }
+                            Layout::Bare => {
+                                RadioGroup::new("Pick", Bind::bound(&mut pick)).show(ui, |ui, _| {
+                                    ui.vertical(|ui| {
+                                        for (value, name, note) in OPTIONS {
+                                            rects.push(crate::interface::radio(ui, Radio::new(value).label(name)).rect);
+                                            crate::theme::form_note(ui, egui_indent, note);
+                                            ui.add_space(2.0);
+                                        }
+                                    });
+                                });
+                            }
+                            Layout::Adapter => {
+                                crate::interface::radio_group(ui, RadioGroup::new("Pick", Bind::bound(&mut pick)), |ui| {
+                                    ui.vertical(|ui| {
+                                        for (value, name, note) in OPTIONS {
+                                            rects.push(crate::interface::radio(ui, Radio::new(value).label(name)).rect);
+                                            crate::theme::form_note(ui, egui_indent, note);
+                                            ui.add_space(2.0);
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                    });
+                });
+                out.textures_delta.clear();
+                shapes = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+            }
+            fn flat(shapes: Vec<egui::Shape>, out: &mut Vec<egui::Shape>) {
+                for shape in shapes {
+                    match shape {
+                        egui::Shape::Vec(inner) => flat(inner, out),
+                        other => out.push(other),
+                    }
+                }
+            }
+            let mut all = Vec::new();
+            flat(shapes, &mut all);
+            let left = |text: &str| {
+                all.iter()
+                    .filter_map(|s| match s {
+                        egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos.x + t.galley.rect.left()),
+                        _ => None,
+                    })
+                    .next_back()
+                    .unwrap_or_else(|| panic!("{layout:?}: no text {text:?} painted"))
+            };
+            // Craft's group runs its body twice in a pass (measuring, then real): the last three are the options shown.
+            let rects = rects.split_off(rects.len().saturating_sub(3));
+            assert_eq!(rects.len(), 3, "{layout:?}");
+            let centres: Vec<f32> = rects.iter().map(|r| r.center().y).collect();
+            (centres, rects[1], left("Second"), left("The second note"))
+        };
+        let (production, _, production_label, production_note) = run(Layout::Production);
+        let (bare, _, bare_label, bare_note) = run(Layout::Bare);
+        let (adapter, adapter_box, adapter_label, adapter_note) = run(Layout::Adapter);
+        let pitch = |c: &[f32]| (c[1] - c[0], c[2] - c[1]);
+        // Production: the note under the label text (toggle_indent), one pitch per option.
+        assert!((production_note - production_label).abs() < 0.5, "production note {production_note} label {production_label}");
+        // D/B's bare group, the layout the look pick showed: 2 pt less per gap (two gaps an option), the note left of the label.
+        let (p, b) = (pitch(&production), pitch(&bare));
+        assert!((p.0 - b.0 - 4.0).abs() < 0.5 && (p.1 - b.1 - 4.0).abs() < 0.5, "bare pitch {b:?} vs production {p:?}");
+        assert!(bare_note < bare_label - 7.5, "bare note {bare_note} label {bare_label}");
+        // The adapter: production's pitch, and the note where production's note starts (so it wraps as production's).
+        let a = pitch(&adapter);
+        assert!((a.0 - p.0).abs() < 0.5 && (a.1 - p.1).abs() < 0.5, "adapter pitch {a:?} vs production {p:?}");
+        assert!((adapter_note - production_note).abs() < 0.5, "adapter note {adapter_note} production note {production_note}");
+        // Craft's label after its mark (differences.md radio-geometry: 8 pt where production's egui radio left 4), so the
+        // Craft label stands 4 pt right of its note; the test fails if Craft's measure changes.
+        const MARK_LABEL_GAP: f32 = 8.;
+        assert!(
+            (adapter_label - adapter_box.right() - MARK_LABEL_GAP).abs() < 0.5,
+            "Craft label at {adapter_label}, box {adapter_box:?}, MARK_LABEL_GAP {MARK_LABEL_GAP}"
+        );
+    }
+
+    /// Preferences keeps the notes aligned below the radio labels at each form width.
+    #[test]
+    fn a_radio_group_in_a_form_row_stays_beside_its_label() {
+        use crate::prefs::RenderMode;
+        use crate::theme::{FORM_LABEL_DIALOG, Type, form_note, form_row, text};
+        use craft::ui::choice::{Radio, RadioGroup};
+        use craft::ui::contract::{Bind, Props as _, ShowContainer as _};
+        const WIDTH: f32 = 540.;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        let run = |layout: u8| {
+            let ctx = egui::Context::default();
+            crate::interface::install(&ctx);
+            crate::theme::apply(&ctx);
+            let mut pick = RenderMode::Auto;
+            let mut last = (f32::NAN, f32::NAN, f32::NAN, (f32::NAN, f32::NAN));
+            for _ in 0..4 {
+                crate::interface::before_input(&ctx, 1.0);
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::Frame::new().inner_margin(20.).show(ui, |ui| {
+                        ui.set_width(WIDTH);
+                        let left = ui.min_rect().left();
+                        let egui_indent = (ui.spacing().icon_width + ui.spacing().icon_spacing - ui.spacing().item_spacing.x).max(0.0);
+                        let mut rects: Vec<egui::Rect> = Vec::new();
+                        let mut used = f32::NAN;
+                        form_row(ui, FORM_LABEL_DIALOG, "Rendering", |ui| {
+                            let start = ui.cursor().left();
+                            match layout {
+                                0 => {
+                                    ui.vertical(|ui| {
+                                        for (mode, name, tip) in RenderMode::ALL {
+                                            rects.push(ui.radio_value(&mut pick, mode, name).rect);
+                                            form_note(ui, egui_indent, text(Type::Caption, tip));
+                                            ui.add_space(2.0);
+                                        }
+                                    });
+                                }
+                                1 => {
+                                    RadioGroup::new("Rendering", Bind::bound(&mut pick)).show(ui, |ui, _| {
+                                        ui.vertical(|ui| {
+                                            for (mode, name, tip) in RenderMode::ALL {
+                                                rects.push(crate::theme::radio(ui, Radio::new(mode).label(name)).rect);
+                                                form_note(ui, egui_indent, text(Type::Caption, tip));
+                                                ui.add_space(2.0);
+                                            }
+                                        });
+                                    });
+                                }
+                                2 => {
+                                    crate::interface::radio_group(ui, RadioGroup::new("Rendering", Bind::bound(&mut pick)), |ui| {
+                                        ui.vertical(|ui| {
+                                            for (mode, name, tip) in RenderMode::ALL {
+                                                rects.push(crate::theme::radio(ui, Radio::new(mode).label(name)).rect);
+                                                form_note(ui, egui_indent, text(Type::Caption, tip));
+                                                ui.add_space(2.0);
+                                            }
+                                        });
+                                    });
+                                }
+                                _ => unreachable!(),
+                            }
+                            used = ui.min_rect().right() - start;
+                        });
+                        // Craft's containers run their bodies more than once in a pass: the last three are the options shown.
+                        let shown = rects.split_off(rects.len().saturating_sub(3));
+                        if shown.len() == 3 {
+                            let c: Vec<f32> = shown.iter().map(|r| r.center().y).collect();
+                            last = (shown[0].left() - left, used, WIDTH - FORM_LABEL_DIALOG, (c[1] - c[0], c[2] - c[1]));
+                        }
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            last
+        };
+        let results: Vec<_> = (0u8..3).map(run).collect();
+        // Beside: the first radio starts in the value column, after the label column (and one item spacing).
+        for (layout, r) in results.iter().enumerate() {
+            assert!(r.0 > FORM_LABEL_DIALOG, "layout {layout}: the group sits under its label (radio x {:.1}, used {:.1})", r.0, r.1);
+        }
+        // The measured group must fit the same value column as the individual choices.
+        assert!((results[2].1 - results[0].1).abs() < 0.5, "adapter width {:.1} vs production {:.1}", results[2].1, results[0].1);
+    }
+
+    /// Keep the editor’s vertical spacing for the Type, Import as and Write lists.
+    #[test]
+    fn radios_in_a_stack_stand_as_far_apart_as_production_s() {
+        use craft::ui::choice::{Radio, RadioGroup};
+        use craft::ui::contract::{Bind, Gap, Props as _, ShowContainer as _};
+        use craft::ui::layout_components::Stack;
+        const NAMES: [&str; 3] = ["First", "Second", "Third"];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 360.));
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        // 0: production's egui radios; 1: D/B's Craft Stack; 2: the Stack with Gap::Stack. The options' vertical centres.
+        let run = |layout: u8| {
+            let mut pick = 0u8;
+            let mut rects: Vec<egui::Rect> = Vec::new();
+            for _ in 0..3 {
+                crate::interface::before_input(&ctx, 1.0);
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    rects.clear();
+                    egui::Frame::new().inner_margin(20.).show(ui, |ui| {
+                        if layout == 0 {
+                            ui.vertical(|ui| {
+                                for (value, name) in (0u8..).zip(NAMES) {
+                                    rects.push(ui.radio_value(&mut pick, value, name).rect);
+                                }
+                            });
+                        } else {
+                            RadioGroup::new("Pick", Bind::bound(&mut pick)).show(ui, |ui, _| {
+                                let stack = if layout == 1 { Stack::new() } else { Stack::new().gap(Gap::Stack) };
+                                stack.show(ui, |ui, _| {
+                                    for (value, name) in (0u8..).zip(NAMES) {
+                                        rects.push(crate::interface::radio(ui, Radio::new(value).label(name)).rect);
+                                    }
+                                });
+                            });
+                        }
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            // Craft's containers run their bodies more than once in a pass: the last three are the options shown.
+            let rects = rects.split_off(rects.len().saturating_sub(3));
+            assert_eq!(rects.len(), 3, "layout {layout}");
+            let c: Vec<f32> = rects.iter().map(|r| r.center().y).collect();
+            (c[1] - c[0], c[2] - c[1])
+        };
+        let spacing = ctx.global_style().spacing.clone();
+        let production = run(0);
+        let row = spacing.interact_size.y + spacing.item_spacing.y;
+        assert!((production.0 - row).abs() < 0.5 && (production.1 - row).abs() < 0.5, "production pitch {production:?} vs {row}");
+        let bare = run(1);
+        assert!(
+            (production.0 - bare.0 - 2.0).abs() < 0.5 && (production.1 - bare.1 - 2.0).abs() < 0.5,
+            "D/B stack {bare:?} vs production {production:?}"
+        );
+        let stack = run(2);
+        assert!((stack.0 - production.0).abs() < 0.5 && (stack.1 - production.1).abs() < 0.5, "Gap::Stack {stack:?} vs production {production:?}");
+    }
+
+    /// Keep the Apply to choices on one line when the available width permits.
+    #[test]
+    fn radios_in_a_row_stand_as_far_apart_as_production_s() {
+        use craft::ui::choice::{Radio, RadioGroup};
+        use craft::ui::contract::{Bind, Gap, Props as _, ShowContainer as _};
+        use craft::ui::layout_components::Row;
+        use egui::accesskit::Role;
+        const NAMES: [&str; 2] = ["Whole layer", "This keyframe"];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 200.));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        // 0: production's egui radios; 1: a Craft Row with its default gap; 2: the Row with Gap::Inline.
+        // Returns (gap from the first option's text end to the second radio, gap from the first radio's box to its text).
+        let run = |layout: u8| {
+            let mut pick = 0u8;
+            let mut rects: Vec<egui::Rect> = Vec::new();
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                crate::interface::before_input(&ctx, 1.0);
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    rects.clear();
+                    egui::Frame::new().inner_margin(20.).show(ui, |ui| {
+                        if layout == 0 {
+                            ui.horizontal(|ui| {
+                                for (value, name) in (0u8..).zip(NAMES) {
+                                    rects.push(ui.radio_value(&mut pick, value, name).rect);
+                                }
+                            });
+                        } else {
+                            RadioGroup::new("Apply to", Bind::bound(&mut pick)).show(ui, |ui, _| {
+                                let row = if layout == 1 { Row::new() } else { Row::new().gap(Gap::Inline) };
+                                row.wrap(true).show(ui, |ui, _| {
+                                    for (value, name) in (0u8..).zip(NAMES) {
+                                        rects.push(crate::interface::radio(ui, Radio::new(value).label(name)).rect);
+                                    }
+                                });
+                            });
+                        }
+                    });
+                });
+                out.textures_delta.clear();
+                nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            }
+            let rects = rects.split_off(rects.len().saturating_sub(2));
+            assert_eq!(rects.len(), 2, "layout {layout}");
+            assert!((rects[0].center().y - rects[1].center().y).abs() < 0.5, "layout {layout}: one line {rects:?}");
+            if layout == 0 {
+                // An egui radio's response covers its circle and its text: the text's end is the response's end.
+                let text_x0 = rects[0].left() + ctx.global_style().spacing.icon_width + ctx.global_style().spacing.icon_spacing;
+                return (rects[1].left() - rects[0].right(), text_x0 - (rects[0].left() + ctx.global_style().spacing.icon_width));
+            }
+            // A Craft radio's response is its box; its text is the label step's Label node.
+            let text = nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Label && (n.label() == Some(NAMES[0]) || n.value() == Some(NAMES[0])))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("layout {layout}: no label node for {}", NAMES[0]));
+            (rects[1].left() - text.x1 as f32, text.x0 as f32 - rects[0].right())
+        };
+        let item = ctx.global_style().spacing.item_spacing.x;
+        let production = run(0);
+        assert!((production.0 - item).abs() < 0.5, "production's radios stand the item spacing apart: {production:?} vs {item}");
+        let bare = run(1);
+        assert!((production.0 - bare.0 - 4.0).abs() < 0.5, "a Craft Row's default gap: {bare:?} vs production {production:?}");
+        assert!(bare.0 < bare.1, "with the default gap a label sits nearer the next radio than its own: {bare:?}");
+        let inline = run(2);
+        assert!((inline.0 - production.0).abs() < 0.5, "Gap::Inline {inline:?} vs production {production:?}");
+        assert!(inline.0 >= inline.1 - 0.5, "a label is no nearer the next radio than its own: {inline:?}");
+    }
+
+    /// A radio’s accessible bounds should include both the ring and the label.
+    #[test]
+    fn a_radio_is_picked_by_a_click_on_its_label() {
+        use craft::ui::choice::{Radio, RadioGroup};
+        use craft::ui::contract::{Bind, Gap, Props as _, ShowContainer as _};
+        use craft::ui::layout_components::Row;
+        use egui::accesskit::Role;
+        const NAMES: [&str; 2] = ["Whole layer", "This keyframe"];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 200.));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let mut pick = 0u8;
+        let mut boxes: Vec<egui::Rect> = Vec::new();
+        let mut frame = |events: Vec<egui::Event>, pick: &mut u8| {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                boxes.clear();
+                egui::Frame::new().inner_margin(20.).show(ui, |ui| {
+                    RadioGroup::new("Apply to", Bind::bound(&mut *pick)).show(ui, |ui, _| {
+                        Row::new().gap(Gap::Inline).show(ui, |ui, _| {
+                            for (value, name) in (0u8..).zip(NAMES) {
+                                boxes.push(crate::interface::radio(ui, Radio::new(value).label(name)).rect);
+                            }
+                        });
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            (out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default(), boxes.split_off(boxes.len().saturating_sub(2)))
+        };
+        frame(vec![], &mut pick);
+        let (nodes, last) = frame(vec![], &mut pick);
+        let text = nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Label && (n.label() == Some(NAMES[1]) || n.value() == Some(NAMES[1])))
+            .and_then(|n| n.bounds())
+            .expect("the second option's text is a Label node");
+        let at = egui::pos2(((text.x0 + text.x1) / 2.0) as f32, ((text.y0 + text.y1) / 2.0) as f32);
+        assert!(!last[1].contains(at), "the probe point {at:?} is on the text, clear of the ring {:?}", last[1]);
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(vec![egui::Event::PointerMoved(at)], &mut pick);
+        frame(vec![click(true)], &mut pick);
+        frame(vec![click(false)], &mut pick);
+        frame(vec![], &mut pick);
+        assert_eq!(pick, 1, "a click on '{}' at {at:?} picks it", NAMES[1]);
+    }
+
+    #[test]
+    fn a_radio_carries_production_s_edge_in_every_palette() {
+        use crate::theme::Palette;
+        use craft::ui::choice::{Radio, RadioGroup};
+        use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Kind {
+            Bare,
+            Plain,
+            Edged,
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 300.));
+        for palette in [Palette::Graphite, Palette::Light, Palette::HighContrast] {
+            let ctx = egui::Context::default();
+            crate::interface::install(&ctx);
+            crate::theme::apply(&ctx);
+            crate::theme::apply_palette(&ctx, palette);
+            // (radio boxes, ring strokes painted on their centres, the second label's painted rect)
+            let run = |events: Vec<egui::Event>, pick: &mut u8, kind: Kind| {
+                crate::interface::before_input(&ctx, 1.0);
+                let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                let mut boxes = Vec::new();
+                let mut out = ctx.run_ui(input, |ui| {
+                    boxes.clear();
+                    egui::Frame::new().inner_margin(20.).show(ui, |ui| {
+                        RadioGroup::new("Pick", Bind::bound(&mut *pick)).show(ui, |ui, _| {
+                            for (value, name, enabled) in [(0u8, "First", true), (1, "Second", true), (2, "Third", false)] {
+                                let radio = Radio::new(value).label(name).enabled(enabled);
+                                let response = match kind {
+                                    Kind::Bare => radio.show(ui),
+                                    Kind::Plain => crate::interface::radio(ui, radio),
+                                    Kind::Edged => crate::theme::radio(ui, radio),
+                                };
+                                boxes.push(response.rect);
+                            }
+                        });
+                    });
+                });
+                out.textures_delta.clear();
+                // In paint order: Craft paints its well while showing the radio, the helpers after it.
+                fn flat(shapes: Vec<egui::Shape>, out: &mut Vec<egui::Shape>) {
+                    for shape in shapes {
+                        match shape {
+                            egui::Shape::Vec(inner) => flat(inner, out),
+                            other => out.push(other),
+                        }
+                    }
+                }
+                let mut shapes = Vec::new();
+                flat(out.shapes.into_iter().map(|s| s.shape).collect(), &mut shapes);
+                let (mut circles, mut edges, mut label) = (Vec::new(), Vec::new(), None);
+                for shape in shapes {
+                    match shape {
+                        // A centred stroke would extend past the clip rectangle.
+                        egui::Shape::Circle(c) if c.stroke.width > 0. && c.stroke.color.a() > 0 => circles.push(c.center),
+                        // Strokes inside a box: Craft's own well line (radio.rs paint) and the helpers' ring.
+                        egui::Shape::Rect(r) if r.stroke.width > 0. && r.stroke.color.a() > 0 => {
+                            edges.push((r.rect, r.stroke, r.stroke_kind, r.corner_radius))
+                        }
+                        egui::Shape::Text(t) if t.galley.text() == "Second" => label = Some(t.galley.rect.translate(t.pos.to_vec2())),
+                        _ => {}
+                    }
+                }
+                // RadioGroup measures before painting. Inspect the final set of boxes.
+                let boxes = boxes.split_off(boxes.len().saturating_sub(3));
+                (boxes, circles, edges, label)
+            };
+            type Edge = (egui::Rect, egui::Stroke, egui::StrokeKind, egui::CornerRadius);
+            // The strokes on a radio's box square, in paint order.
+            let on_box = |edges: &[Edge], b: egui::Rect| {
+                let square = egui::Rect::from_center_size(b.center(), Vec2::splat(b.width()));
+                let on = edges.iter().filter(|(r, ..)| (r.min - square.min).length() < 0.5 && (r.max - square.max).length() < 0.5);
+                on.map(|&(_, s, kind, round)| (s, kind, round)).collect::<Vec<_>>()
+            };
+            // What a helper adds on a box: the strokes after as many as Craft's bare radio paints there in the same state.
+            let added = |with: &[Edge], bare: &[Edge], b: egui::Rect| on_box(with, b).split_off(on_box(bare, b).len().min(on_box(with, b).len()));
+            // The ring a helper paints: Craft's own primitive on the box (the square, fully rounded, stroked inside).
+            let ring = |b: egui::Rect, c: Color32| (egui::Stroke::new(1.0, c), egui::StrokeKind::Inside, egui::CornerRadius::from(b.width() / 2.0));
+            let faded = |c: Color32| c.gamma_multiply(ctx.global_style().visuals.disabled_alpha());
+            // Production's strokes, from the palette (theme::restyle and with_control_edges), not from the visuals.
+            let (plain_rest, plain_hover) = match palette {
+                Palette::Graphite => (None, None),
+                Palette::Light => (Some(T.border), None),
+                Palette::HighContrast => (Some(T.control_edge), Some(T.text)),
+            };
+            let mut pick = 0u8;
+            // Craft's bare radio: no ring of the control edge on any member (the gap, measured in graphite).
+            run(vec![], &mut pick, Kind::Bare);
+            let (boxes, _, bare, _) = run(vec![], &mut pick, Kind::Bare);
+            if palette == Palette::Graphite {
+                for b in &boxes {
+                    let edge = on_box(&bare, *b);
+                    assert!(edge.iter().all(|(s, ..)| s.color != T.control_edge), "{palette:?}: Craft's bare radio paints no control edge {edge:?}");
+                }
+            } else {
+                // An outline offset from the well would double the ring in light and high contrast.
+                for b in &boxes {
+                    let square = egui::Rect::from_center_size(b.center(), Vec2::splat(b.width()));
+                    let own = on_box(&bare, *b);
+                    assert!(
+                        own.iter().any(|(s, kind, _)| s.width == 1.0 && *kind == egui::StrokeKind::Inside),
+                        "{palette:?}: Craft's bare radio rings its box {square:?} with a 1 pt inside line ({own:?})"
+                    );
+                }
+            }
+            for (kind, rest, hover) in [(Kind::Plain, plain_rest, plain_hover), (Kind::Edged, Some(T.control_edge), Some(T.text_dim))] {
+                run(vec![], &mut pick, kind);
+                let (boxes, circles, edges, label) = run(vec![], &mut pick, kind);
+                assert_eq!(boxes.len(), 3);
+                for (i, b) in boxes.iter().enumerate() {
+                    let want = rest.map(|c| ring(*b, if i == 2 { faded(c) } else { c }));
+                    assert_eq!(added(&edges, &bare, *b), want.into_iter().collect::<Vec<_>>(), "{palette:?} {kind:?}: radio {i} (box {b:?}) at rest");
+                    assert!(circles.iter().all(|c| c.distance(b.center()) > 0.01), "{palette:?} {kind:?}: no egui circle stroke on radio {i}");
+                }
+                // Under the pointer: the visuals' hovered stroke (production's with_control_edges: the dim ink), over what
+                // Craft's bare radio paints under the pointer.
+                let over = boxes[1].center();
+                run(vec![egui::Event::PointerMoved(over)], &mut pick, Kind::Bare);
+                let (_, _, bare_over, _) = run(vec![], &mut pick, Kind::Bare);
+                run(vec![egui::Event::PointerMoved(over)], &mut pick, kind);
+                let (_, _, edges, _) = run(vec![], &mut pick, kind);
+                let want = hover.map(|c| ring(boxes[1], c));
+                assert_eq!(added(&edges, &bare_over, boxes[1]), want.into_iter().collect::<Vec<_>>(), "{palette:?} {kind:?}: a hovered radio's ring");
+                // A click on the second radio's label (clear of its box) picks it.
+                let label = label.unwrap_or_else(|| panic!("{palette:?} {kind:?}: the radio paints its label"));
+                let at = label.center();
+                assert!(at.x > boxes[1].right() + 4., "{palette:?}: the probe {at:?} is on the label, clear of the box {:?}", boxes[1]);
+                let click = |pressed: bool| egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                pick = 0;
+                run(vec![egui::Event::PointerMoved(at)], &mut pick, kind);
+                run(vec![click(true)], &mut pick, kind);
+                run(vec![click(false)], &mut pick, kind);
+                run(vec![egui::Event::PointerGone], &mut pick, kind);
+                assert_eq!(pick, 1, "{palette:?} {kind:?}: a click on the label picks the radio");
+                pick = 0;
+                run(vec![], &mut pick, kind);
+            }
+        }
+    }
+
+    /// Light and high-contrast controls retain their visible border.
+    #[test]
+    fn an_action_carries_production_s_frame_edge_in_every_palette() {
+        use crate::theme::Palette;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 300.));
+        for palette in [Palette::Graphite, Palette::Light, Palette::HighContrast] {
+            let ctx = egui::Context::default();
+            crate::interface::install(&ctx);
+            crate::theme::apply(&ctx);
+            crate::theme::apply_palette(&ctx, palette);
+            // The strokes painted on each control's rect: an action, an unselected and a selected choice.
+            let run = |events: Vec<egui::Event>| {
+                crate::interface::before_input(&ctx, 1.0);
+                let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                let mut rects = Vec::new();
+                let mut out = ctx.run_ui(input, |ui| {
+                    rects.clear();
+                    egui::Frame::new().inner_margin(20.).show(ui, |ui| {
+                        rects.push(ui.add(Action::new("Go")).rect);
+                        rects.push(ui.add(Action::choice(false, "Solid")).rect);
+                        rects.push(ui.add(Action::choice(true, "Linear")).rect);
+                    });
+                });
+                out.textures_delta.clear();
+                let mut shapes = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+                let mut strokes = Vec::new();
+                while let Some(shape) = shapes.pop() {
+                    match shape {
+                        egui::Shape::Vec(inner) => shapes.extend(inner),
+                        egui::Shape::Rect(r) if r.stroke.width > 0. && r.stroke.color.a() > 0 => strokes.push((r.rect, r.stroke)),
+                        _ => {}
+                    }
+                }
+                // Look only for border inks. The selection fill can also stroke a toggle.
+                let edges = [T.border, T.control_edge, T.text, T.text_dim];
+                rects
+                    .iter()
+                    .map(|rect| strokes.iter().filter(|(r, s)| r == rect && edges.contains(&s.color)).map(|&(_, s)| s).collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            };
+            let (rest, hover) = match palette {
+                Palette::Graphite => (None, None),
+                Palette::Light => (Some(T.border), None),
+                Palette::HighContrast => (Some(T.control_edge), Some(T.text)),
+            };
+            let edge = |c: Option<Color32>| c.map(|c| egui::Stroke::new(1.0, c)).into_iter().collect::<Vec<_>>();
+            run(vec![]);
+            let painted = run(vec![]);
+            assert_eq!(painted, vec![edge(rest), vec![], edge(rest)], "{palette:?}: action, unselected and selected choice at rest");
+            // Under the pointer: the visuals' hovered stroke on the action and on an unselected choice.
+            let rects = {
+                let mut rects = Vec::new();
+                crate::interface::before_input(&ctx, 1.0);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    rects.clear();
+                    egui::Frame::new().inner_margin(20.).show(ui, |ui| {
+                        rects.push(ui.add(Action::new("Go")).rect);
+                        rects.push(ui.add(Action::choice(false, "Solid")).rect);
+                        rects.push(ui.add(Action::choice(true, "Linear")).rect);
+                    });
+                });
+                out.textures_delta.clear();
+                rects
+            };
+            for (i, rect) in rects.iter().take(2).enumerate() {
+                run(vec![egui::Event::PointerMoved(rect.center())]);
+                let painted = run(vec![]);
+                assert_eq!(painted[i], edge(hover), "{palette:?}: control {i} hovered");
+            }
+            run(vec![egui::Event::PointerGone]);
+        }
+    }
+
+    /// The type picker must shrink to the available width in a narrow Properties dock.
+    fn type_row(picker: &dyn Fn(&mut Ui)) -> (egui::Rect, egui::Rect) {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 300.));
+        let (mut rect, mut label) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        for pass in 0..4 {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(pass as f64 * 0.1), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let column = egui::Rect::from_min_size(egui::pos2(20., 20.), egui::vec2(175., 200.));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+                    ui.set_max_width(175.);
+                    crate::theme::form_row(ui, crate::theme::FORM_LABEL_DOCK, "Type", |ui| picker(ui));
+                });
+            });
+            out.textures_delta.clear();
+            let mut shapes = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+            while let Some(shape) = shapes.pop() {
+                match shape {
+                    egui::Shape::Vec(inner) => shapes.extend(inner),
+                    egui::Shape::Text(t) if t.galley.text() == "Type" => label = t.galley.rect.translate(t.pos.to_vec2()),
+                    _ => {}
+                }
+            }
+            rect = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("b50.type_row.picker"))).unwrap_or(egui::Rect::NOTHING);
+        }
+        (rect, label)
+    }
+
+    /// On the label's line (the column starts at y 20, a row is TARGET 28 pt) and after the label column (x 20 + 78 + 8).
+    fn beside(rect: egui::Rect) -> bool {
+        rect.top() < 20. + crate::theme::TARGET - 0.5 && rect.left() > 20. + crate::theme::FORM_LABEL_DOCK + 8. - 0.5
+    }
+
+    fn keep_rect(ui: &Ui, rect: egui::Rect) {
+        ui.data_mut(|d| d.insert_temp(egui::Id::unique("b50.type_row.picker"), rect));
+    }
+
+    /// The 89 pt column in a narrow dock has room for the value and chevron.
+    #[test]
+    fn a_picker_stays_beside_its_label_in_a_narrow_dock_row() {
+        let (rect, label) = type_row(&|ui: &mut Ui| {
+            let r = Picker::new("symbol_kind").width(crate::theme::fit(ui, 150.0)).selected_text("Graphic").show_ui(ui, |_| {});
+            keep_rect(ui, r.response.rect);
+        });
+        assert!(rect.width() <= 89. + 0.5, "the picker takes the row's 89 pt: {rect:?}");
+        assert!(beside(rect), "beside the label {label:?} (column at x 20, y 20; controls from x 106): {rect:?}");
+    }
+
+    /// Programmatic focus stays quiet until the first keyboard navigation event.
+    #[test]
+    fn a_focus_set_in_code_shows_craft_s_ring_only_after_the_first_tab() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 300.));
+        // Both unticked: no mark is painted in an accent ink that could pass for a ring.
+        let mut on = [false, false];
+        let frame = |events: Vec<egui::Event>, focus_first: bool, on: &mut [bool; 2]| {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let (mut focused, mut rects) = ([false; 2], [egui::Rect::NOTHING; 2]);
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Frame::new().inner_margin(20.).show(ui, |ui| {
+                    let [a, b] = &mut *on;
+                    let first = ui.check(a, "First");
+                    if focus_first {
+                        first.request_focus();
+                    }
+                    let second = ui.check(b, "Second");
+                    focused = [first.has_focus(), second.has_focus()];
+                    rects = [first.rect, second.rect];
+                });
+            });
+            out.textures_delta.clear();
+            let mut shapes = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+            let mut rings = Vec::new();
+            while let Some(shape) = shapes.pop() {
+                match shape {
+                    egui::Shape::Vec(inner) => shapes.extend(inner),
+                    egui::Shape::Rect(r) if r.stroke.width > 0. && r.stroke.color == T.accent => rings.push(r.rect),
+                    egui::Shape::Path(p) if p.stroke.width > 0. && matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if c == T.accent) => {
+                        rings.push(p.visual_bounding_rect())
+                    }
+                    _ => {}
+                }
+            }
+            // A ring round a control meets its rect; the neighbour's (6 pt away) does not reach 2 pt inside it.
+            let ringed = rects.map(|rect| rings.iter().any(|ring| ring.intersects(rect.shrink(2.))));
+            (focused, ringed, rings)
+        };
+        frame(vec![], false, &mut on);
+        // The dialog opens: its first control takes the focus in code.
+        frame(vec![], true, &mut on);
+        let (focused, ringed, rings) = frame(vec![], false, &mut on);
+        assert_eq!(focused, [true, false], "the first check holds the focus set in code");
+        assert_eq!(ringed, [false, false], "Craft paints no focus ring for a focus set in code (focus-visible); rings {rings:?}");
+        let tab = |pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(vec![tab(true)], false, &mut on);
+        frame(vec![tab(false)], false, &mut on);
+        let (focused, ringed, rings) = frame(vec![], false, &mut on);
+        assert_eq!(focused, [false, true], "one Tab moves the focus to the second check");
+        assert_eq!(ringed, [false, true], "after the Tab Craft rings the focused check; rings {rings:?}");
+    }
+
+    fn ui_key_width(ctx: &egui::Context) -> f32 {
+        ctx.fonts_mut(|f| f.layout_no_wrap("F".to_owned(), font(Type::Key), T.text_faint).size().x)
     }
 }

@@ -13,10 +13,11 @@
 //!
 //! View state only: what a colour is used for is the caller's (a tool's swatch, or a command).
 
-use crate::interface::EditorUi as _;
 use crate::a11y::Named;
+use crate::interface::EditorUi as _;
 use crate::theme::{T, Type, text, to_color32, with_type};
 use anicraft_engine::doc::Rgba;
+use craft::ui::contract::{Props as _, Show as _};
 use egui::{Color32, Id, Key, Pos2, Rect, Response, Sense, Stroke, StrokeKind, pos2, vec2};
 
 /// One palette cell, in points.
@@ -185,7 +186,7 @@ fn close_picker(ctx: &egui::Context, popup: Id) {
 }
 
 /// The colour the stage handed picker `popup`, once (one never collected is dropped).
-fn take_picked(ctx: &egui::Context, popup: Id) -> Option<[u8; 3]> {
+pub(crate) fn take_picked(ctx: &egui::Context, popup: Id) -> Option<[u8; 3]> {
     let (to, c, frame) = dropper(ctx).picked?;
     let stale = !fresh(ctx, frame);
     if stale || to == popup {
@@ -319,9 +320,11 @@ pub(crate) fn picker(ui: &mut egui::Ui, popup: Id, c: &mut [u8; 4], alpha: bool,
     let (top_rect, _) = ui.allocate_exact_size(vec2(width, ui.spacing().interact_size.y), Sense::hover());
     ui.add_space(4.0);
     let mut over: Option<[u8; 3]> = None;
+    let mut palette = None;
     match view {
         View::Swatches => {
-            let (picked, o) = swatches(ui, [c[0], c[1], c[2]]);
+            let (picked, o, grid) = swatches(ui, [c[0], c[1], c[2]]);
+            palette = Some(grid);
             over = o;
             ui.data_mut(|d| match over {
                 Some(o) => {
@@ -353,31 +356,32 @@ pub(crate) fn picker(ui: &mut egui::Ui, popup: Id, c: &mut [u8; 4], alpha: bool,
     }
     let shown = over.map_or(*c, |h| [h[0], h[1], h[2], c[3]]);
     {
-    let mut top = ui.new_child(egui::UiBuilder::new().max_rect(top_rect).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt("picker_top"));
-    let ui = &mut top;
-    let (r, _) = ui.allocate_exact_size(vec2(CELL * 2.5, ui.spacing().interact_size.y), Sense::hover());
-    egui::color_picker::show_color_at(ui.painter(), c32(shown), r);
-    ui.painter().rect_stroke(r, T.rc(), Stroke::new(1.0, T.border), StrokeKind::Inside);
-    if let Some(h) = hex_field(ui, popup, c, shown, alpha) {
-        *c = h;
-        remember(ui.ctx(), popup, [h[0], h[1], h[2]]);
-        changed = true;
-    }
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if view_toggle(ui, view).clicked() {
-            view = if view == View::Swatches { View::Mixer } else { View::Swatches };
-            ui.data_mut(|d| d.insert_temp(view_id, view));
-        }
-        if let Some(none) = none
-            && ui.choice(*none, tr!("No colour")).on_hover_text(tr!("Draw without this colour")).clicked()
-        {
-            *none = !*none;
+        let mut top =
+            ui.new_child(egui::UiBuilder::new().max_rect(top_rect).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt("picker_top"));
+        let ui = &mut top;
+        let (r, _) = ui.allocate_exact_size(vec2(CELL * 2.5, ui.spacing().interact_size.y), Sense::hover());
+        egui::color_picker::show_color_at(ui.painter(), c32(shown), r);
+        ui.painter().rect_stroke(r, T.rc(), Stroke::new(1.0, T.border), StrokeKind::Inside);
+        if let Some(h) = hex_field(ui, popup, c, shown, alpha, palette) {
+            *c = h;
+            remember(ui.ctx(), popup, [h[0], h[1], h[2]]);
             changed = true;
-            if close_on_pick {
-                close_picker(ui.ctx(), popup);
-            }
         }
-    });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if view_toggle(ui, view).clicked() {
+                view = if view == View::Swatches { View::Mixer } else { View::Swatches };
+                ui.data_mut(|d| d.insert_temp(view_id, view));
+            }
+            if let Some(none) = none
+                && ui.choice(*none, tr!("No colour")).on_hover_text(tr!("Draw without this colour")).clicked()
+            {
+                *none = !*none;
+                changed = true;
+                if close_on_pick {
+                    close_picker(ui.ctx(), popup);
+                }
+            }
+        });
     }
     ui.add_space(4.0);
     ui.caption(text(Type::Caption, tr!("Or click anything on the stage to take its colour.")));
@@ -388,16 +392,25 @@ pub(crate) fn picker(ui: &mut egui::Ui, popup: Id, c: &mut [u8; 4], alpha: bool,
             let tip = tr!("Alpha: 0 % is clear, 100 % opaque");
             ui.caption(tr!("Alpha")).on_hover_text(tip);
             let mut pct = f32::from(c[3]) / 255.0 * 100.0;
-            ui.spacing_mut().slider_width = 148.0;
-            // The theme's slider rail is the popup's own colour, so the bar would vanish into it.
             let name = tr!("Alpha");
-            let bar = ui.scope(|ui| {
-                let v = ui.visuals_mut();
-                v.widgets.inactive.bg_fill = T.hover;
-                v.selection.bg_fill = T.accent;
-                ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).show_value(false))
-            }).inner.named(name);
-            let num = with_type(ui, Type::Data, |ui| ui.add(crate::interface::Number::new(&mut pct).range(0.0..=100.0).suffix(" %").max_decimals(0).speed(0.5))).named(name);
+            // Craft's slider draws its own rail and thumb from the theme, at the old 148 px track.
+            let mut shown = f64::from(pct);
+            let (id, rect) = ui.allocate_space(vec2(148.0, ui.spacing().interact_size.y));
+            // The popup is as dark as Craft's unfilled rail, so the part past the thumb would vanish; A drew its rail in `hover`:
+            // a groove under the slider keeps the whole track visible (the thumb sits 6 px in).
+            ui.painter().rect_filled(Rect::from_center_size(rect.center(), vec2(rect.width() - 12.0, 3.0)), 1.5, T.hover);
+            let bar = craft::ui::value_drag::Slider::new(craft::ui::contract::Bind::bound(&mut shown), 0.0..=100.0)
+                .label(name)
+                .id(id)
+                .show_at(ui, rect)
+                .response;
+            if bar.changed() {
+                pct = shown as f32;
+            }
+            let num = with_type(ui, Type::Data, |ui| {
+                ui.add(crate::interface::Number::new(&mut pct).range(0.0..=100.0).suffix(" %").max_decimals(0).speed(0.5))
+            })
+            .named(name);
             let r = bar.union(num);
             if r.on_hover_text(tip).changed() {
                 c[3] = (pct.clamp(0.0, 100.0) / 100.0 * 255.0).round() as u8;
@@ -457,21 +470,31 @@ fn view_toggle(ui: &mut egui::Ui, view: View) -> Response {
 
 /// The hex field: shows `shown` (the colour, or the swatch under the pointer), and takes a
 /// typed colour as soon as it reads as one.
-fn hex_field(ui: &mut egui::Ui, popup: Id, c: &[u8; 4], shown: [u8; 4], alpha: bool) -> Option<[u8; 4]> {
+fn hex_field(ui: &mut egui::Ui, popup: Id, c: &[u8; 4], shown: [u8; 4], alpha: bool, palette: Option<Response>) -> Option<[u8; 4]> {
     let buf_id = popup.with("hex");
     let current = to_hex(shown, alpha);
     let mut s: String = ui.data(|d| d.get_temp(buf_id)).unwrap_or_else(|| current.clone());
-    let r = with_type(ui, Type::Data, |ui| ui.add(egui::TextEdit::singleline(&mut s).desired_width(if alpha { 86.0 } else { 66.0 }).char_limit(10)));
-    let r = r.named(tr!("Hex colour")).on_hover_text(if alpha { tr!("Hex colour: #rrggbb, or #rrggbbaa with alpha") } else { tr!("Hex colour: #rrggbb") });
+    // The Data face (monospace 12) is Craft's mono run at the app's `typography.mono.size`, as the zoom field's.
+    let field = crate::interface::Input::new(&mut s)
+        .mono()
+        .id_salt("hex")
+        .desired_width(if alpha { 86.0 } else { 66.0 })
+        .char_limit(10)
+        .name(tr!("Hex colour"));
+    let r = ui.add(field).on_hover_text(if alpha { tr!("Hex colour: #rrggbb, or #rrggbbaa with alpha") } else { tr!("Hex colour: #rrggbb") });
+    // One Shift+Tab from the field reaches the swatch grid (egui would walk the Craft field's editable part first).
+    if let Some(grid) = &palette {
+        crate::interface::preceding_stop(&r, grid);
+    }
     let mut out = None;
-    if r.has_focus() || r.lost_focus() {
+    if craft::ui::runtime::focus::is_focused(ui.ctx(), r.id) || crate::interface::edit_ended(&r) {
         if r.changed()
             && let Some(p) = parse_hex(&s, alpha)
             && p != *c
         {
             out = Some(p);
         }
-        if r.lost_focus() {
+        if crate::interface::edit_ended(&r) {
             // Back to the colour it holds (an unreadable entry is dropped).
             ui.data_mut(|d| d.remove::<String>(buf_id));
         } else {
@@ -520,14 +543,19 @@ fn side_step(cells: &[(Rect, [u8; 3])], i: usize, right: bool) -> usize {
 /// document's swatches under that. Returns the colour picked, and the one under the pointer or
 /// else the keyboard's cursor. With the grid focused the arrows move the cursor from cell to
 /// cell, and Enter or Space picks the cell it is on.
-fn swatches(ui: &mut egui::Ui, current: [u8; 3]) -> (Option<[u8; 3]>, Option<[u8; 3]>) {
+fn swatches(ui: &mut egui::Ui, current: [u8; 3]) -> (Option<[u8; 3]>, Option<[u8; 3]>, Response) {
     let recent: Vec<[u8; 3]> = ui.data(|d| d.get_temp::<Recent>(recent_id())).map(|r| r.colours).unwrap_or_default();
     let doc = document_colours(ui.ctx());
     let doc_rows = doc.len().div_ceil(COLS + 1);
     let gap = CELL * 0.5;
     let width = CELL * (COLS + 1) as f32 + gap;
     let height = CELL * (ROWS + 1) as f32 + gap + if doc_rows > 0 { gap + CELL * (doc_rows + 1) as f32 } else { 0.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    // The grid's response (its hit area and accessible bounds) is its cells' rect. In a justified popup column
+    // `allocate_exact_size` places the cells at their size but gives the response the column's width, so in a picker
+    // popup wider than the grid (its fill-type row, differences.md popup-compact-buttons) the grid's node reached past
+    // its last column (314 pt for a 273 pt grid).
+    let column = egui::Layout::top_down(egui::Align::Min);
+    let (rect, resp) = ui.with_layout(column, |ui| ui.allocate_exact_size(vec2(width, height), Sense::click())).inner;
     let painter = ui.painter_at(rect.expand(2.0));
     let o = rect.min;
     // Each cell: where it is, and its colour.
@@ -664,7 +692,7 @@ fn swatches(ui: &mut egui::Ui, current: [u8; 3]) -> (Option<[u8; 3]>, Option<[u8
     } else {
         None
     };
-    (picked.map(|(_, c)| c), over)
+    (picked.map(|(_, c)| c), over, resp)
 }
 
 #[cfg(test)]
@@ -711,6 +739,55 @@ mod tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), 216, "no colour twice");
+    }
+
+    /// The hex field (a Craft input, as production's egui field): a click gives it the keyboard
+    /// (egui's text focus too, which the array preview reads), each typed text that reads as a
+    /// colour is taken at once, an unreadable one changes nothing, and Escape leaves the field
+    /// showing the colour it holds.
+    #[test]
+    fn the_hex_field_takes_each_typed_colour_and_drops_an_unreadable_one() {
+        use egui::accesskit::{Node, Role, TreeUpdate};
+        use egui::{Event, Modifiers, PointerButton, Pos2};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx);
+        let id = Id::unique("hex_popup");
+        let mut c = [255, 255, 255, 255];
+        let frame = |ctx: &egui::Context, c: &mut [u8; 4], events: Vec<Event>| -> (bool, TreeUpdate) {
+            let mut changed = false;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 500.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| changed = picker(ui, id, c, false, None, true));
+            out.textures_delta.clear();
+            (changed, out.platform_output.accesskit_update.expect("the accessibility tree"))
+        };
+        fn find<'a>(t: &'a TreeUpdate, label: &str) -> Option<&'a Node> {
+            t.nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some(label))
+        }
+        let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        frame(&ctx, &mut c, Vec::new());
+        let (_, t) = frame(&ctx, &mut c, Vec::new());
+        let node = find(&t, "Hex colour").expect("the hex field");
+        assert_eq!(node.role(), Role::TextInput);
+        assert_eq!(node.value(), Some("#ffffff"));
+        let b = node.bounds().expect("on screen");
+        let at = Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(&ctx, &mut c, vec![Event::PointerMoved(at)]);
+        frame(&ctx, &mut c, vec![button(true)]);
+        frame(&ctx, &mut c, vec![button(false)]);
+        frame(&ctx, &mut c, Vec::new());
+        assert!(ctx.text_edit_focused(), "a click gives the hex field the keyboard");
+        let (changed, _) = frame(&ctx, &mut c, vec![key(egui::Key::A, Modifiers::COMMAND), Event::Text("#10aabb".to_owned())]);
+        assert!(changed && c == [0x10, 0xaa, 0xbb, 255], "taken as soon as it reads as a colour: {c:?}");
+        let (changed, _) = frame(&ctx, &mut c, vec![key(egui::Key::A, Modifiers::COMMAND), Event::Text("#12".to_owned())]);
+        assert!(!changed && c == [0x10, 0xaa, 0xbb, 255], "an unreadable entry changes nothing: {c:?}");
+        frame(&ctx, &mut c, vec![key(egui::Key::Escape, Modifiers::NONE)]);
+        frame(&ctx, &mut c, Vec::new());
+        let (_, t) = frame(&ctx, &mut c, Vec::new());
+        assert!(!ctx.text_edit_focused(), "Escape leaves the field");
+        assert_eq!(find(&t, "Hex colour").and_then(Node::value), Some("#10aabb"), "back to the colour it holds");
+        assert_eq!(c, [0x10, 0xaa, 0xbb, 255]);
     }
 
     /// #434, #435, #437: the top row shows the swatch under the pointer, as a colour and as hex,
@@ -816,6 +893,30 @@ mod tests {
         frame(&ctx, &mut c, vec![Event::PointerGone]);
         let (over, _) = frame(&ctx, &mut c, Vec::new());
         assert_eq!(over, None, "gone with the pointer");
+    }
+
+    /// The palette’s accessible bounds and hit area must follow the cells even in a wider, justified column.
+    #[test]
+    fn the_palette_node_is_as_wide_as_its_cells_in_a_wider_column() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 600.0));
+        let mut bounds = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let column = Rect::from_min_size(egui::pos2(20.0, 20.0), vec2(330.0, 500.0));
+                let menu = egui::UiBuilder::new().layout(egui::Layout::top_down_justified(egui::Align::Min)).max_rect(column);
+                ui.scope_builder(menu, |ui| swatches(ui, [255, 255, 255]));
+            });
+            out.textures_delta.clear();
+            let tree = out.platform_output.accesskit_update.expect("the accessibility tree");
+            bounds = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Colour swatches")).and_then(|n| n.bounds());
+        }
+        let grid = bounds.expect("the palette's node");
+        let cells = CELL * (COLS + 1) as f32 + CELL * 0.5;
+        assert!(((grid.x1 - grid.x0) as f32 - cells).abs() < 0.5, "the palette's node is {} wide, its cells {cells}", grid.x1 - grid.x0);
+        assert!((grid.x0 as f32 - 20.0).abs() < 0.5, "and starts at the column's start, as its cells do: {}", grid.x0);
     }
 
     /// #990: with the palette focused by Tab, the arrows walk the swatches and Enter or Space
@@ -1358,6 +1459,8 @@ mod tests {
         use std::cell::Cell;
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
+        // Route the pointer through the same input pass as the editor's Craft controls.
+        crate::interface::install(&ctx);
         let a = Id::unique("no_colour_popup");
         let c = Cell::new([10, 20, 30, 255]);
         let none = Cell::new(false);
@@ -1397,6 +1500,8 @@ mod tests {
         use std::cell::Cell;
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
+        // Route the pointer through the same input pass as the editor's Craft controls.
+        crate::interface::install(&ctx);
         let a = Id::unique("stop_picker");
         let c = Cell::new([10, 20, 30, 255]);
         let none = Cell::new(false);

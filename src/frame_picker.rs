@@ -350,15 +350,15 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label(tr!("Background"));
+        ui.caption(tr!("Background"));
         let now = app.prefs.thumbnail_background;
         let mut choice = now;
         let shown = ThumbnailBackground::ALL.iter().find(|(v, _)| *v == now).map_or("", |(_, label)| crate::i18n::t(label));
-        egui::ComboBox::from_id_salt("frame_picker_background")
+        crate::interface::Picker::new("frame_picker_background")
             .selected_text(shown)
             .show_ui(ui, |ui| {
                 for (v, label) in ThumbnailBackground::ALL {
-                    ui.selectable_value(&mut choice, v, crate::i18n::t(label));
+                    ui.choose(&mut choice, v, crate::i18n::t(label));
                 }
             })
             .response

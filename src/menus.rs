@@ -43,7 +43,9 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
         }
         // Windows and Linux: no name before the menus; the window title already shows it.
         for ((top, label), key) in TOP_MENUS.into_iter().zip(&labels).zip(&keys) {
-            let title = if underline { egui::WidgetText::from(crate::theme::access_key_label(label, key.map(|(i, _)| i))) } else { egui::WidgetText::from(label.as_str()) };
+            // Shaping across the access key boundary can change kerning. Keep the
+            // same text runs whether the keyboard indicators are visible or not.
+            let title = crate::theme::access_key_label(label, key.map(|(i, _)| i), underline);
             let r = ui.menu_button(title, |ui| {
                 ui.set_min_width(230.0);
                 // The menu's own area, which egui leaves anonymous: a menu named by its title.
@@ -569,17 +571,17 @@ fn labeled_item(app: &mut App, ui: &mut egui::Ui, spec: &CommandSpec, label: Str
     // Settings show whether they are on, as check items do.
     let on = checked(app, spec.id);
     let name = label.clone();
-    let label = match on {
-        Some(true) => format!("✔ {label}"),
-        Some(false) => format!("   {label}"),
-        None => label,
+    // Craft's mark column draws the check, as for every check row of a menu (check_item, ui_item).
+    let button = match on {
+        Some(on) => crate::interface::Action::menu_check(on, label),
+        None => crate::interface::Action::new(label),
     };
-    let button = crate::interface::Action::new(label).shortcut_text(text(Type::Key, platform::shortcut_label(app.keymap.primary(spec.id).unwrap_or(""))));
+    let button = button.shortcut_text(text(Type::Key, platform::shortcut_label(app.keymap.primary(spec.id).unwrap_or(""))));
     // What this build can't do stays in its usual place, dimmed, saying why (the web build).
     let missing = platform::unavailable(spec.id);
     let r = ui.add_enabled(enabled(app, spec.id) && missing.is_none(), button);
-    // A setting is a check item to a screen reader too: its name without the tick drawn for
-    // the eye, and whether it is on (every toggling command, not one of them).
+    // A setting is a check item to a screen reader too: its command's name, whether it is on
+    // (every toggling command, not one of them) and its key.
     if let Some(on) = on {
         use egui::accesskit::{Role, Toggled};
         ui.ctx().accesskit_node_builder(r.id, |node| {
@@ -627,8 +629,8 @@ pub fn cmd_item(app: &mut App, ui: &mut egui::Ui, id: &str) {
 /// A check item for state that is not a registry command's own (context menus). `label` is
 /// already in the interface language (`tr!`).
 pub fn check_item(ui: &mut egui::Ui, label: &str, checked: bool, enabled: bool) -> bool {
-    let label = if checked { format!("✔ {label}") } else { format!("   {label}") };
-    let clicked = ui.add_enabled(enabled, crate::interface::Action::new(label)).clicked();
+    // Craft's mark column draws the check; the row is a checked menu item named by its plain label.
+    let clicked = ui.add_enabled(enabled, crate::interface::Action::menu_check(checked, label)).clicked();
     if clicked {
         pressed(ui);
         ui.close();
@@ -638,12 +640,12 @@ pub fn check_item(ui: &mut egui::Ui, label: &str, checked: bool, enabled: bool) 
 
 /// A view item (not a registry command); `label` is already translated.
 fn ui_item(ui: &mut egui::Ui, label: &str, shortcut: &str, checked: Option<bool>) -> bool {
-    let label_text = match checked {
-        Some(true) => format!("✔ {label}"),
-        Some(false) => format!("   {label}"),
-        None => label.to_string(),
+    // A setting's row is a checked menu item named by its plain label; Craft's mark column draws the check.
+    let action = match checked {
+        Some(on) => crate::interface::Action::menu_check(on, label),
+        None => crate::interface::Action::new(label),
     };
-    let clicked = ui.add(crate::interface::Action::new(label_text).shortcut_text(text(Type::Key, platform::shortcut_label(shortcut)))).clicked();
+    let clicked = ui.add(action.shortcut_text(text(Type::Key, platform::shortcut_label(shortcut)))).clicked();
     if clicked {
         pressed(ui);
         ui.close();

@@ -13,6 +13,9 @@ use crate::a11y::Named;
 use crate::app::App;
 use crate::theme::{FORM_LABEL_DIALOG, T, Type, form_row, text, to_color32};
 use anicraft_engine::doc::{LayerId, LayerKind, MAX_LAYER_HEIGHT, Rgba};
+use craft::ui::choice::{Radio, RadioGroup};
+use craft::ui::contract::{Bind, Gap, Props as _, ShowContainer as _};
+use craft::ui::layout_components::{Row, Stack};
 use egui::Key;
 use serde_json::{Value, json};
 
@@ -160,21 +163,18 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             });
         } else {
             form_row(ui, FORM_LABEL_DIALOG, tr!("Name"), |ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(f32::INFINITY)).named(tr!("Layer name"));
-                if d.focus {
-                    crate::theme::focus_selected(ui, &r, &d.name);
-                    d.focus = false;
-                }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                let r = ui.add(crate::interface::Input::new(&mut d.name).desired_width(f32::INFINITY).name(tr!("Layer name")).focus_selected_once(d.focus));
+                d.focus &= !crate::interface::holds_focus(&r);
+                if crate::interface::entered(&r) {
                     submit = true;
                 }
             });
         }
         form_row(ui, FORM_LABEL_DIALOG, tr!("Layer"), |ui| {
             let r = crate::theme::checkbox(ui, &mut d.visible, tr!("Show"));
-            if several && d.focus {
+            if several && d.focus && ui.is_visible() && !ui.is_sizing_pass() {
                 // With no name to type, the keyboard starts on the first thing to set.
-                r.request_focus();
+                crate::interface::focus(&r);
                 d.focus = false;
             }
             crate::theme::checkbox(ui, &mut d.locked, tr!("Lock"));
@@ -185,38 +185,45 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 ui.caption(text(Type::Body, type_label(&d.ty)));
                 return;
             }
+            let masked = can_mask || d.ty == "masked";
+            let guided = can_guide || d.ty == "guided";
+            // The note goes under the list, as it did under the egui radios.
             ui.vertical(|ui| {
-                for (k, name) in types() {
-                    let allowed = match k {
-                        "masked" => can_mask || d.ty == k,
-                        "guided" => can_guide || d.ty == k,
-                        _ => true,
-                    };
-                    let r = ui.add_enabled(allowed, egui::RadioButton::new(d.ty == k, name));
-                    let r = if allowed {
-                        r
-                    } else if k == "masked" {
-                        r.on_disabled_hover_text(tr!("Only a layer right under a mask layer can be masked"))
-                    } else {
-                        r.on_disabled_hover_text(tr!("Only a layer right under a motion guide can be guided"))
-                    };
-                    if r.clicked() {
-                        d.ty = k.to_string();
-                    }
-                }
+                RadioGroup::new(tr!("Type"), Bind::bound(&mut d.ty)).show(ui, |ui, _| {
+                    // Production's radios one under another: a 28 pt row and the 6 pt item spacing (Craft's Stack gap).
+                    Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
+                        for (k, name) in types() {
+                            let allowed = match k {
+                                "masked" => masked,
+                                "guided" => guided,
+                                _ => true,
+                            };
+                            let r = crate::interface::radio(ui, Radio::new(k.to_owned()).label(name).enabled(allowed));
+                            if !allowed {
+                                r.on_disabled_hover_text(if k == "masked" {
+                                    tr!("Only a layer right under a mask layer can be masked")
+                                } else {
+                                    tr!("Only a layer right under a motion guide can be guided")
+                                });
+                            }
+                        }
+                    });
+                });
                 mixed_note(ui, d, &["type"]);
             });
         });
         if d.ty == "mask" {
             form_row(ui, FORM_LABEL_DIALOG, tr!("Mask type"), |ui| {
-                ui.horizontal(|ui| {
-                    for (k, name, what) in mask_types() {
-                        if ui.radio(d.mask == k, name).on_hover_text(what).clicked() {
-                            d.mask = k.to_string();
+                RadioGroup::new(tr!("Mask type"), Bind::bound(&mut d.mask)).show(ui, |ui, _| {
+                    // Production's egui radios in a horizontal row stood the 8 pt item spacing apart (Gap::Inline);
+                    // the Row's default Gap::Row (4 pt) put each label nearer the next radio than its own.
+                    Row::new().gap(Gap::Inline).show(ui, |ui, _| {
+                        for (k, name, what) in mask_types() {
+                            crate::interface::radio(ui, Radio::new(k.to_owned()).label(name)).on_hover_text(what);
                         }
-                    }
-                    mixed_note(ui, d, &["mask"]);
+                    });
                 });
+                mixed_note(ui, d, &["mask"]);
             });
         }
         form_row(ui, FORM_LABEL_DIALOG, tr!("Outline colour"), |ui| {
@@ -447,6 +454,49 @@ mod tests {
         let other = tl_other(&app, &ids);
         open(&mut app, Some(other));
         assert_eq!(app.layer_props.as_ref().unwrap().layers, vec![other]);
+    }
+
+    /// Keep 8 pt between Mask type options when they fit on one row.
+    #[test]
+    fn mask_type_radios_stand_production_s_item_spacing_apart() {
+        use egui::accesskit::Role;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, Session::new(sample::demo()), Some(std::path::PathBuf::from("unused.png")));
+        let id = app.s.layer;
+        app.s.execute("layer.set_properties", &json!({"layer": id.0, "type": "mask"})).unwrap();
+        open(&mut app, Some(id));
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            let input =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 940.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |_| window(&mut app, &ctx));
+            out.textures_delta.clear();
+            nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        }
+        let find = |role: Role, text: &str| {
+            nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == role && (n.label() == Some(text) || (n.label().is_none() && n.value() == Some(text))))
+                .and_then(|n| n.bounds())
+                .unwrap_or_else(|| panic!("no {role:?} '{text}'"))
+        };
+        let item = ctx.global_style().spacing.item_spacing.x as f64;
+        for (this, next) in [("Shape", "Alpha"), ("Alpha", "Luminance")] {
+            let (radio, text, after) = (find(Role::RadioButton, this), find(Role::Label, this), find(Role::RadioButton, next));
+            assert!(((radio.y0 + radio.y1) - (after.y0 + after.y1)).abs() <= 2.0, "{this} and {next} on one line: {radio:?} {after:?}");
+            let gap = after.x0 - text.x1;
+            assert!(
+                (gap - item).abs() <= 0.5,
+                "{this}'s text ends the item spacing ({item}) before the {next} radio: {gap:.1} ({text:?} -> {after:?})"
+            );
+            assert!(
+                gap >= text.x0 - radio.x1 - 0.5,
+                "{this}'s text is no nearer the next radio than its own: own {:.1} next {gap:.1}",
+                text.x0 - radio.x1
+            );
+        }
     }
 
     /// A layer of the demo that is not one of `ids`.

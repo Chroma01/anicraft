@@ -46,70 +46,72 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     folders.sort_by_key(|(_, p)| p.to_lowercase());
     let (mut submit, mut cancel) = (false, false);
     let title = tr!("Create New Symbol");
-    let shown = crate::windows::new(ctx, title).id(egui::Id::unique("new_symbol")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0]).show(ctx, |ui| {
-        ui.set_min_width(360.0);
-        form_row(ui, FORM_LABEL_DOCK, tr!("Name"), |ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(f32::INFINITY)).named(tr!("Name"));
-            if d.focus {
-                crate::theme::focus_selected(ui, &r, &d.name);
-                d.focus = false;
-            }
-            if r.changed() {
-                d.error = None;
-            }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                submit = true;
-            }
-        });
-        form_row(ui, FORM_LABEL_DOCK, tr!("Type"), |ui| {
-            crate::interface::Picker::new("new_symbol_kind")
-                .width(200.0)
-                .selected_text(crate::panels::symbol_kind_label(d.kind))
-                .show_ui(ui, |ui| {
-                    for k in KINDS {
-                        if ui.choice(d.kind == k, crate::panels::symbol_kind_label(k)).clicked() {
-                            d.kind = k;
-                        }
-                    }
-                })
-                .response
-                .set_name(tr!("Type"));
-        });
-        form_row(ui, FORM_LABEL_DOCK, tr!("Folder"), |ui| {
-            crate::interface::Picker::new("new_symbol_folder")
-                .width(200.0)
-                .selected_text(folder_label(doc, d.folder))
-                .show_ui(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                        if ui.choice(d.folder.is_none(), tr!("Library (top level)")).clicked() {
-                            d.folder = None;
-                            d.error = None;
-                        }
-                        for (f, path) in &folders {
-                            if ui.choice(d.folder == Some(*f), path.as_str()).clicked() {
-                                d.folder = Some(*f);
-                                d.error = None;
+    let shown = crate::windows::new(ctx, title)
+        .id(egui::Id::unique("new_symbol"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            form_row(ui, FORM_LABEL_DOCK, tr!("Name"), |ui| {
+                let r = ui.add(crate::interface::Input::new(&mut d.name).desired_width(f32::INFINITY).name(tr!("Name")).focus_selected_once(d.focus));
+                d.focus &= !crate::interface::holds_focus(&r);
+                if r.changed() {
+                    d.error = None;
+                }
+                if crate::interface::entered(&r) {
+                    submit = true;
+                }
+            });
+            form_row(ui, FORM_LABEL_DOCK, tr!("Type"), |ui| {
+                crate::interface::Picker::new("new_symbol_kind")
+                    .width(200.0)
+                    .selected_text(crate::panels::symbol_kind_label(d.kind))
+                    .show_ui(ui, |ui| {
+                        for k in KINDS {
+                            if ui.choice(d.kind == k, crate::panels::symbol_kind_label(k)).clicked() {
+                                d.kind = k;
                             }
                         }
-                    });
-                })
-                .response
-                .on_hover_text(tr!("The Library folder the new symbol goes into"))
-                .set_name(tr!("Folder"));
-        });
-        if let Some(err) = &d.error {
-            ui.caption(text(Type::Caption, err).color(T.error));
-        }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui.action(tr!("OK")).clicked() {
-                submit = true;
+                    })
+                    .response
+                    .set_name(tr!("Type"));
+            });
+            form_row(ui, FORM_LABEL_DOCK, tr!("Folder"), |ui| {
+                crate::interface::Picker::new("new_symbol_folder")
+                    .width(200.0)
+                    .selected_text(folder_label(doc, d.folder))
+                    .show_ui(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            if ui.choice(d.folder.is_none(), tr!("Library (top level)")).clicked() {
+                                d.folder = None;
+                                d.error = None;
+                            }
+                            for (f, path) in &folders {
+                                if ui.choice(d.folder == Some(*f), path.as_str()).clicked() {
+                                    d.folder = Some(*f);
+                                    d.error = None;
+                                }
+                            }
+                        });
+                    })
+                    .response
+                    .on_hover_text(tr!("The Library folder the new symbol goes into"))
+                    .set_name(tr!("Folder"));
+            });
+            if let Some(err) = &d.error {
+                ui.caption(text(Type::Caption, err).color(T.error));
             }
-            if ui.action(tr!("Cancel")).clicked() {
-                cancel = true;
-            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.action(tr!("OK")).clicked() {
+                    submit = true;
+                }
+                if ui.action(tr!("Cancel")).clicked() {
+                    cancel = true;
+                }
+            });
         });
-    });
     crate::a11y::name_title_bar(&shown, title);
     if !egui::Popup::is_any_open(ctx) {
         if !cancel && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
@@ -202,5 +204,52 @@ mod tests {
         let sym = app.s.doc.library.iter().find(|s| s.name == "Hero").expect("created");
         assert_eq!(sym.kind, SymbolKind::Button);
         assert_eq!(app.s.editing_symbol(), Some(sym.id));
+    }
+
+    /// The Name field opens holding the keyboard with the offered name selected, as production's egui field did
+    /// (`theme::focus_selected`, #196): typing replaces the name and Enter in the field creates the symbol. Escape
+    /// from the focused field still cancels the dialog and creates nothing.
+    #[test]
+    fn the_name_opens_selected_so_typing_replaces_it_and_escape_from_it_cancels() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let before = app.s.doc.library.len();
+        let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let pass = |app: &mut App, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| window(app, ui.ctx()));
+            out.textures_delta.clear();
+        };
+        app.invoke("library.new_symbol");
+        let offered = app.new_symbol.as_ref().expect("the dialog opens").name.clone();
+        assert!(!offered.is_empty());
+        for _ in 0..3 {
+            pass(&mut app, Vec::new());
+        }
+        let id = ctx.memory(|m| m.focused()).expect("the Name field holds the keyboard");
+        let state = egui::TextEdit::load_state(&ctx, id).expect("the Name field's text state");
+        let range = state.cursor.char_range().expect("the Name field has a selection");
+        let (a, b) = (range.primary.index, range.secondary.index);
+        assert_eq!(
+            (a.min(b), a.max(b)),
+            (egui::text::CharIndex(0), egui::text::CharIndex(offered.chars().count())),
+            "the whole name {offered:?} is selected"
+        );
+        assert!(app.new_symbol.as_ref().is_some_and(|d| !d.focus), "the one-shot focus flag is spent once the field holds the keyboard");
+        pass(&mut app, vec![egui::Event::Text("Hero".into())]);
+        pass(&mut app, vec![key(Key::Enter)]);
+        assert!(app.new_symbol.is_none(), "Enter in the Name field creates the symbol and closes the dialog");
+        assert!(app.s.doc.library.iter().any(|s| s.name == "Hero"), "typing replaced the selected name");
+        assert!(!app.s.doc.library.iter().any(|s| s.name == "Hero".to_owned() + &offered), "the offered name was replaced, not added to");
+        assert_eq!(app.s.doc.library.len(), before + 1);
+
+        app.invoke("library.new_symbol");
+        for _ in 0..3 {
+            pass(&mut app, Vec::new());
+        }
+        assert!(ctx.memory(|m| m.focused()).is_some(), "the Name field holds the keyboard again");
+        pass(&mut app, vec![key(Key::Escape)]);
+        assert!(app.new_symbol.is_none(), "Escape from the focused Name field cancels the dialog");
+        assert_eq!(app.s.doc.library.len(), before + 1, "a cancelled dialog creates nothing");
     }
 }

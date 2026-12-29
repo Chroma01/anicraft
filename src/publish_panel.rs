@@ -18,6 +18,8 @@ use crate::app::App;
 use crate::theme::{FORM_LABEL_DIALOG, T, TARGET, Type, form_note, form_row, text};
 use anicraft_engine::doc::publish::{FrameRange, MAX_KEYFRAME_INTERVAL, MAX_VIDEO_KBITS, MIN_VIDEO_KBITS, NeedsFfmpeg, PixelFormat, PublishFormat, PublishProfile, VideoContainer, VideoProblem, VideoProfile, VideoSettings};
 use anicraft_engine::publish::{self, Control, Outcome, Publisher, Report, Status};
+use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::display::{Progress, Spinner};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -462,7 +464,7 @@ fn optional_number(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, o: Option
         if let Some(mut n) = o.value
             // A value out of range (crf 60 after renaming a WebM to .mp4) stays as it is, for
             // the note below to report, instead of being changed without a word.
-            && ui.add(egui::DragValue::new(&mut n).range(o.range).clamp_existing_to_range(false).suffix(o.suffix).speed(0.2)).named(o.label).on_hover_text(o.tip).changed()
+            && ui.add(crate::interface::Number::new(&mut n).range(o.range).suffix(o.suffix).speed(0.2)).named(o.label).on_hover_text(o.tip).changed()
         {
             set(app, f, o.key, json!(n), true);
         }
@@ -492,11 +494,11 @@ fn encoding_rows(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, v: &VideoSe
     if container == Some(VideoContainer::Mp4) || e.h264_profile.is_some() {
         let name = |p: Option<VideoProfile>| p.map_or_else(|| tr!("Automatic").to_string(), profile_name);
         form_row(ui, FORM_LABEL_DIALOG, tr!("Profile"), |ui| {
-            egui::ComboBox::from_id_salt("publish_video_profile")
+            crate::interface::Picker::new("publish_video_profile")
                 .selected_text(name(e.h264_profile))
                 .show_ui(ui, |ui| {
                     for choice in std::iter::once(None).chain(VideoProfile::ALL.into_iter().map(Some)) {
-                        if ui.selectable_label(e.h264_profile == choice, name(choice)).clicked() {
+                        if ui.choice(e.h264_profile == choice, name(choice)).clicked() {
                             set(app, f, "h264_profile", choice.map_or(Value::Null, |p| json!(p.key())), false);
                         }
                     }
@@ -509,11 +511,11 @@ fn encoding_rows(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, v: &VideoSe
     let colour = colour_name;
     let current = e.pixel_format.unwrap_or_default();
     form_row(ui, FORM_LABEL_DIALOG, tr!("Colour detail"), |ui| {
-        egui::ComboBox::from_id_salt("publish_video_pixel_format")
+        crate::interface::Picker::new("publish_video_pixel_format")
             .selected_text(colour(current))
             .show_ui(ui, |ui| {
                 for pf in PixelFormat::ALL {
-                    if ui.selectable_label(current == pf, colour(pf)).clicked() {
+                    if ui.choice(current == pf, colour(pf)).clicked() {
                         // The default is kept as no setting, so files stay as they were.
                         set(app, f, "pixel_format", if pf == PixelFormat::default() { Value::Null } else { json!(pf.key()) }, false);
                     }
@@ -919,18 +921,25 @@ fn job_rows(ui: &mut egui::Ui, job: &Job) {
                 let (s, c) = status_text(o.status);
                 ui.caption(text(Type::Label, s).color(c));
             } else if job.running == Some(*f) {
-                if total > 0 {
-                    let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
-                    ui.add(egui::ProgressBar::new(frac).desired_width(160.0).text(text(Type::DataSmall, format!("{done} / {total}"))));
-                } else {
-                    ui.add(egui::Spinner::new());
-                    ui.caption(text(Type::Label, tr!("Working…")));
-                }
+                running_cell(ui, label(*f), done, total);
             } else {
                 ui.caption(text(Type::Label, tr!("Waiting")));
             }
             ui.caption(text(Type::Path, file.as_str()).color(T.text_dim));
         });
+    }
+}
+
+/// The running format's cell. With a frame count, the count stays readable as text beside a Craft
+/// bar named for the format; until the exporter has a count, a busy spinner named for it, and Working….
+fn running_cell(ui: &mut egui::Ui, name: &'static str, done: u64, total: u64) {
+    if total > 0 {
+        ui.caption(text(Type::DataSmall, format!("{done} / {total}")));
+        let (_, rect) = ui.allocate_space(egui::vec2(160.0, TARGET));
+        Progress::new(done as f32 / total as f32).label(name).show_at(ui, rect);
+    } else {
+        Spinner::new().label(name).show(ui);
+        ui.caption(text(Type::Label, tr!("Working…")));
     }
 }
 
@@ -959,7 +968,7 @@ fn report_rows(ui: &mut egui::Ui, r: &Report) {
                 // Artwork was left out: the picture is partial, and the report says so.
                 ui.horizontal(|ui| {
                     ui.add_space(128.0);
-                    ui.add(egui::Label::new(text(Type::Caption, sentence(&crate::i18n::t_dyn(&o.warning)))).wrap());
+                    crate::interface::caption(ui, text(Type::Caption, sentence(&crate::i18n::t_dyn(&o.warning))).into(), egui::TextWrapMode::Wrap);
                 });
             }
         }
@@ -995,6 +1004,89 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn the_running_format_reads_its_frames_beside_a_bar_named_for_it() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let gif = label(PublishFormat::Gif);
+        for (done, total) in [(0, 0), (3, 8), (9, 8)] {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                ui.horizontal(|ui| running_cell(ui, gif, done, total));
+            });
+            frame.textures_delta.clear();
+            let tree = frame.platform_output.accesskit_update.expect("publish progress accessibility");
+            let text = |t: &str| tree.nodes.iter().find(|(_, n)| n.value() == Some(t) || n.label() == Some(t)).map(|(_, n)| n);
+            let mark = &tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == egui::accesskit::Role::ProgressIndicator && n.label() == Some(gif))
+                .expect("a progress indicator named for the running format")
+                .1;
+            if total == 0 {
+                assert!(mark.is_busy() && mark.numeric_value().is_none(), "no frame count yet: busy, no fraction");
+                assert!(text("Working…").is_some(), "Working… stays readable");
+            } else {
+                let count = text(&format!("{done} / {total}")).expect("the frame count reads as text").bounds().unwrap();
+                let bar = mark.bounds().unwrap();
+                assert!(bar.x0 >= count.x1 && bar.width() >= 159.0, "the {}-wide bar follows its count", bar.width());
+                assert_eq!(mark.numeric_value(), Some((done as f64 / total as f64).min(1.0)), "the fraction, clamped");
+                assert!(!mark.is_busy());
+            }
+        }
+    }
+
+    #[test]
+    fn a_report_shows_its_left_out_warning_as_wrapped_caption_text_under_the_message() {
+        // Upstream #1124 added the warning line as an egui label; it is the same Craft caption as the message above it.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let message = "Clips were approximated.";
+        let warning = "Artwork was left out of 3 frames because its filter is not supported by this format, so those frames are partial.";
+        let mut o = Outcome {
+            format: PublishFormat::Html,
+            status: Status::Published,
+            files: Vec::new(),
+            message: message.into(),
+            left_out: true,
+            warning: warning.into(),
+        };
+        let report = Report { outcomes: vec![o.clone()] };
+        let lines = |r: &Report| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut frame = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 600.0))), ..Default::default() },
+                |ui| report_rows(ui, r),
+            );
+            frame.textures_delta.clear();
+            let tree = frame.platform_output.accesskit_update.expect("report accessibility");
+            let line = |t: &str| {
+                tree.nodes
+                    .iter()
+                    .find(|(_, n)| n.value() == Some(t))
+                    .map(|(_, n)| (n.role(), n.label().map(str::to_owned), n.bounds().expect("bounds")))
+            };
+            let count = tree.nodes.iter().filter(|(_, n)| n.value() == Some(sentence(message).as_str())).count();
+            (line(&sentence(message)), line(&sentence(warning)), count)
+        };
+        let (shown, warned, _) = lines(&report);
+        let (role, name, said) = shown.expect("the message reads as text");
+        let (warning_role, warning_name, warned) = warned.expect("the warning reads as text");
+        assert_eq!((role, warning_role), (egui::accesskit::Role::Label, egui::accesskit::Role::Label), "both lines are static text");
+        assert_eq!((name, warning_name), (None, None), "a caption keeps its words as its value, not as a name");
+        assert!(warned.y0 >= said.y1 - 0.5, "the warning sits under the message");
+        assert!((warned.x0 - said.x0).abs() < 0.5, "both lines start at the report's indent");
+        assert!(warned.height() > said.height() + 4.0, "the long warning wraps in the 420 pt report instead of running off it");
+        // A warning that only repeats the message is not said twice.
+        o.warning = o.message.clone();
+        let (_, _, said_lines) = lines(&Report { outcomes: vec![o] });
+        assert_eq!(said_lines, 1, "a warning equal to the message is one line");
     }
 
     #[test]
@@ -1147,5 +1239,57 @@ mod tests {
         assert_eq!(sentence("the movie has no sounds"), "The movie has no sounds.");
         assert_eq!(sentence(""), "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The video encoder rows (#801) on the interface's Number and Picker: a stored quality outside the MP4 range is shown
+    /// and kept as it is (for the note to report), as egui's clamp_existing_to_range(false) kept it, and a profile is
+    /// chosen from the Profile picker's rows.
+    #[test]
+    fn the_video_rows_keep_an_out_of_range_quality_and_take_a_profile_from_their_picker() {
+        use egui::accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeId};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let mut app = App::with_context(&ctx, Session::new(sample::demo()), Some(std::path::PathBuf::from("unused.png")));
+        // A WebM allows crf 60. Renamed to .mp4 (at most 51), the value stays.
+        app.run("publish.settings_set", json!({"format": "video", "output": "walk.webm"}));
+        app.run("publish.settings_set", json!({"format": "video", "crf": 60}));
+        app.run("publish.settings_set", json!({"format": "video", "output": "walk.mp4"}));
+        assert_eq!(app.s.doc.publish.video.encoding.crf, Some(60), "the fixture's stored quality");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 1200.0));
+        let draw = |app: &mut App, events: Vec<egui::Event>| -> Vec<(NodeId, Node)> {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| options(app, ui, PublishFormat::Video));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let find = |nodes: &[(NodeId, Node)], label: &str, role: Option<Role>| {
+            nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label) && role.is_none_or(|r| n.role() == r))
+                .map(|(id, n)| (*id, n.clone()))
+                .unwrap_or_else(|| panic!("no accessible {label}"))
+        };
+        let click = |id: NodeId| {
+            egui::Event::AccessKitActionRequest(ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None })
+        };
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = draw(&mut app, vec![]);
+        }
+        let quality = nodes.iter().find(|(_, n)| n.label() == Some("Quality") && n.numeric_value().is_some()).expect("the Quality number");
+        assert_eq!(quality.1.numeric_value(), Some(60.0), "the field shows the stored quality");
+        assert_eq!(app.s.doc.publish.video.encoding.crf, Some(60), "showing the row does not pull the quality into range");
+        let (picker, _) = find(&nodes, "Profile", Some(Role::ComboBox));
+        draw(&mut app, vec![click(picker)]);
+        for _ in 0..2 {
+            nodes = draw(&mut app, vec![]);
+        }
+        let (row, _) = find(&nodes, "Baseline (oldest phones)", None);
+        draw(&mut app, vec![click(row)]);
+        draw(&mut app, vec![]);
+        assert_eq!(app.s.doc.publish.video.encoding.h264_profile, Some(VideoProfile::Baseline), "the chosen profile is stored");
     }
 }

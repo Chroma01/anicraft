@@ -276,7 +276,10 @@ fn rgba(c: Rgba) -> [u8; 4] {
 
 pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
     const ZOOM_WIDTH: f32 = 56.0;
-    const ZOOM_MENU_LABEL: &str = "   ";
+    use craft::behavior::IconId;
+    use craft::ui::buttons::IconButton;
+    use craft::ui::contract::{Entry, PopupKind, Props as _, Show as _, ShowContainer as _, Trigger};
+    use craft::ui::menu::{Menu, menu_rows};
     let stage_size = format!("{} × {} px", app.s.doc.stage.width, app.s.doc.stage.height); // i18n-exempt: stage size, numbers and a unit
     let breadcrumbs = |app: &mut App, ui: &mut egui::Ui| {
         // The scene being edited; the menu switches scenes and manages them.
@@ -415,45 +418,53 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
             let ppp = ui.ctx().pixels_per_point();
             let z = app.view.zoom * ppp;
             let canvas = app.stage_cache.canvas;
-            // The presets arrow alone opens the menu, as in Animate: clicking the text never does.
-            // The arrow is an icon drawn over a blank button (the fonts may lack an arrow glyph).
-            let arrow = ui.menu_button(ZOOM_MENU_LABEL, |ui| {
-                if ui.choice(false, tr!("Fit in window")).clicked() {
-                    ui.close();
-                    app.view.fit = true;
-                }
-                for pct in [25.0f32, 50.0, 100.0, 200.0, 400.0, 800.0] {
-                    if ui.choice((z * 100.0 - pct).abs() < 0.5, text(Type::Data, format!("{pct:>4.0}%"))).clicked() {
-                        ui.close();
-                        app.zoom_about(canvas, canvas.center(), pct / (100.0 * ppp), ppp);
-                    }
-                }
-            });
-            crate::icons::paint(ui.painter(), Rect::from_center_size(arrow.response.rect.center(), vec2(12.0, 12.0)), Icon::ChevronDown, if arrow.response.hovered() { T.icon_hot } else { T.icon });
-            if arrow.response.gained_focus() {
-                arrow.response.scroll_to_me(None);
+            // Only the arrow opens presets. The number remains a separate text stop.
+            let presets = tr!("Zoom presets");
+            let (_, arrow_rect) = ui.allocate_space(vec2(TARGET, TARGET));
+            let arrow = IconButton::new(IconId::new("chevron_down")).label(presets).popup(PopupKind::Menu).show_at(ui, arrow_rect).response;
+            if arrow.gained_focus() {
+                arrow.scroll_to_me(None);
             }
-            arrow.response.set_name(tr!("Zoom presets"));
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("zoom_arrow"), arrow.response.rect));
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("zoom_arrow"), arrow.rect));
+            let menu = Menu::new(presets).values().opened_by(&arrow, Trigger::Press);
+            let selection = crate::interface::menu_scope(ui, |ui| {
+                menu.show(ui, |ui, _| {
+                    let mut choices = vec![Entry::new(None, tr!("Fit in window")).into()];
+                    for pct in [25_u16, 50, 100, 200, 400, 800] {
+                        let checked = (z * 100.0 - f32::from(pct)).abs() < 0.5;
+                        choices.push(Entry::new(Some(pct), format!("{pct}%")).checked(checked).into());
+                    }
+                    menu_rows(ui, &choices)
+                })
+            });
+            if let Some(choice) = selection.inner.flatten() {
+                match choice {
+                    None => app.view.fit = true,
+                    Some(pct) => app.zoom_about(canvas, canvas.center(), f32::from(pct) / (100.0 * ppp), ppp),
+                }
+            }
             // Enter submits the displayed percentage; other focus loss applies only edits.
             let was_editing = app.zoom_text.is_some();
-            let mut draft = app.zoom_text.take().unwrap_or_else(|| ZoomDraft { text: format!("{:>4.0}%", z * 100.0), edited: false });
-            let field = with_type(ui, Type::Data, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut draft.text).desired_width(ZOOM_WIDTH).char_limit(7)).named(tr!("Zoom"))
-            });
+            let mut draft = app.zoom_text.take().unwrap_or_else(|| ZoomDraft { text: format!("{:>4.0}%", z * 100.0), edited: false, select: false });
+            let select = std::mem::take(&mut draft.select);
+            let field = ui.add(
+                crate::interface::Input::new(&mut draft.text).mono().desired_width(ZOOM_WIDTH).char_limit(7).name(tr!("Zoom")).select_all(select),
+            );
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("zoom_field"), field.rect));
-            if field.gained_focus() {
+            let focused = craft::ui::runtime::focus::is_focused(ui.ctx(), field.id);
+            if !was_editing && focused {
                 field.scroll_to_me(None);
-            }
-            if !was_editing && field.gained_focus() && !field.changed() {
-                // Type digits over digits, not over the percent sign, with the old number
-                // selected so typing replaces it instead of adding to it (#1094).
-                draft.text = format!("{:.0}", z * 100.0);
-                crate::theme::focus_selected(ui, &field, &draft.text);
+                if !field.changed() {
+                    // Type digits over digits, not over the percent sign, with the old number selected so typing
+                    // replaces it instead of adding to it (#1094). Craft selects it at the start of the next pass,
+                    // before that pass's typing (Input::select_all).
+                    draft.text = format!("{:.0}", z * 100.0);
+                    draft.select = true;
+                }
             }
             draft.edited |= field.changed();
-            let enter = (field.has_focus() || (was_editing && field.lost_focus())) && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if field.lost_focus() || enter {
+            let enter = crate::interface::entered(&field);
+            if crate::interface::edit_ended(&field) || (was_editing && !focused) {
                 let typed = draft.text.trim();
                 let typed = typed.strip_suffix('%').unwrap_or(typed).trim();
                 if (draft.edited || enter)
@@ -462,10 +473,7 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
                 {
                     app.zoom_about(canvas, canvas.center(), pct / (100.0 * ppp), ppp);
                 }
-                if enter {
-                    ui.memory_mut(|m| m.surrender_focus(field.id));
-                }
-            } else if field.has_focus() {
+            } else if focused {
                 app.zoom_text = Some(draft);
             }
             // Beside the zoom, as in Animate (#251): a toggle, on = the pasteboard is hidden.
@@ -482,11 +490,8 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
     };
     let label_width = |label: &str, font| ui.painter().layout_no_wrap(label.to_owned(), font, T.text).rect.width();
     let spacing = ui.spacing();
-    let button_width = |label| {
-        (label_width(label, crate::theme::font(Type::Body)) + 2.0 * spacing.button_padding.x).max(spacing.interact_size.x)
-    };
     let view_width = label_width(&stage_size, crate::theme::font(Type::Data))
-        + button_width(ZOOM_MENU_LABEL)
+        + TARGET
         + ZOOM_WIDTH + crate::theme::TARGET + 4.0 // Clip button, sized by timeline::icon_button.
         + 3.0 * spacing.item_spacing.x;
     // Reserve the controls first. Even on a very narrow Stage, leave room to
@@ -893,14 +898,14 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
         let instance_count = sel.iter().filter(|e| matches!(e.kind, ElementKind::Symbol { .. })).count();
         ui.push_id("prop_instance_header", |ui| {
             if mixed_art {
-                ui.label(text(Type::Heading, tr!("Mixed")));
+                ui.caption(text(Type::Heading, tr!("Mixed")));
             }
             if let Some(first) = first_instance {
                 instance_header(app, ui, first, instance_count > 1, &mixed_values);
             }
-            ui.separator();
+            ui.rule();
             selection_actions(app, ui, &sel);
-            ui.separator();
+            ui.rule();
         });
     }
 
@@ -995,15 +1000,48 @@ fn layer_effects(app: &mut App, ui: &mut egui::Ui, layer: &anicraft_engine::doc:
     let has_key = layer.keyframe_at(frame).is_some();
     let mut scope = if app.effects_scope == EffectOf::Frame && has_key { EffectOf::Frame } else { EffectOf::Layer };
     row_prose(ui, tr!("Apply to"), |ui| {
-        if ui.radio(scope == EffectOf::Layer, tr!("Whole layer")).on_hover_text(tr!("The effects apply to everything the layer draws, on every frame")).clicked() {
-            scope = EffectOf::Layer;
-            app.effects_scope = scope;
+        use craft::ui::choice::{Radio, RadioGroup};
+        use craft::ui::contract::{Bind, Gap, Props as _, ShowContainer as _};
+        use craft::ui::layout_components::Row;
+        let shown = scope;
+        let mut clicked = None;
+        // The two radios' boxes as laid out last (the group's body runs twice in a pass: measuring, then real).
+        let names = [tr!("Whole layer"), tr!("This keyframe")];
+        let mut boxes = [egui::Rect::NOTHING; 2];
+        RadioGroup::new(tr!("Apply to"), Bind::bound(&mut scope)).show(ui, |ui, _| {
+            // Wrap the pair in a narrow dock and use the inline gap between adjacent options.
+            Row::new().gap(Gap::Inline).wrap(true).show(ui, |ui, _| {
+                let r = crate::interface::radio(ui, Radio::new(EffectOf::Layer).label(names[0]));
+                boxes[0] = r.rect;
+                if r.on_hover_text(tr!("The effects apply to everything the layer draws, on every frame")).clicked() {
+                    clicked = Some(EffectOf::Layer);
+                }
+                let r = crate::interface::radio(ui, Radio::new(EffectOf::Frame).label(names[1]).enabled(has_key));
+                boxes[1] = r.rect;
+                let r = r.on_hover_text(tr!("The effects apply over the keyframe at the playhead, inside the layer's own; a classic or shape tween carries them to the next keyframe's")).on_disabled_hover_text(tr!("This frame is empty on the layer: a keyframe's effects need a keyframe"));
+                if r.clicked() {
+                    clicked = Some(EffectOf::Frame);
+                }
+            });
+        });
+        // A wrapped group reports the width it was given. The form needs the full
+        // single-line width to know when it can put the label beside the group again.
+        // Each radio response covers just the ring, not the text to its right.
+        let wrapped = boxes.iter().all(|b| b.is_positive()) && (boxes[0].center().y - boxes[1].center().y).abs() > 1.0;
+        if wrapped && !ui.layout().main_wrap() {
+            use craft::behavior::Proposal;
+            use craft::ui::contract::Show as _;
+            use craft::ui::display::Text;
+            let gap = craft::ui::style::StyleCx::of_env(ui.ctx(), &craft::ui::runtime::env::Env::of(ui)).control().gap;
+            let labels: f32 = names.into_iter().map(|s| Text::new(s).sample(s).measure_in(ui, Proposal::Ideal).x).sum();
+            let one_line = boxes[0].width() + boxes[1].width() + 2.0 * gap + labels + ui.spacing().item_spacing.x;
+            ui.expand_to_include_x((boxes[0].left() + one_line).max(ui.max_rect().right() + 1.0));
         }
-        let r = ui.add_enabled(has_key, egui::RadioButton::new(scope == EffectOf::Frame, tr!("This keyframe")));
-        let r = r.on_hover_text(tr!("The effects apply over the keyframe at the playhead, inside the layer's own; a classic or shape tween carries them to the next keyframe's")).on_disabled_hover_text(tr!("This frame is empty on the layer: a keyframe's effects need a keyframe"));
-        if r.clicked() {
-            scope = EffectOf::Frame;
-            app.effects_scope = scope;
+        // A click keeps its scope even when it was already shown (Whole layer on an empty frame
+        // while This keyframe is kept), as the egui radios' clicks did; a key pick changes it.
+        if let Some(picked) = clicked.or((scope != shown).then_some(scope)) {
+            scope = picked;
+            app.effects_scope = picked;
         }
     });
     // The effects of every selected layer that takes them (the first one's show).
@@ -1421,13 +1459,24 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             // rewritten (#116). The engine refuses a scale too near zero.
             // Whole percentages without a decimal ("100 %"), so both fields, the lock and the
             // mixed mark fit beside the label at the dock's default width.
-            let percent = |v: f64, _: std::ops::RangeInclusive<usize>| if (v - v.round()).abs() < 0.05 { format!("{v:.0}") } else { format!("{v:.1}") };
-            let a = ui
-                .add(egui::DragValue::new(&mut sx).suffix(" %").speed(0.5).range(-10000.0..=10000.0).clamp_existing_to_range(false).max_decimals(1).custom_formatter(percent))
-                .named(tr!("Scale width"));
-            let b = ui
-                .add(egui::DragValue::new(&mut sy).suffix(" %").speed(0.5).range(-10000.0..=10000.0).clamp_existing_to_range(false).max_decimals(1).custom_formatter(percent))
-                .named(tr!("Scale height"));
+            let a = ui.add(
+                crate::interface::Number::new(&mut sx)
+                    .suffix(" %")
+                    .speed(0.5)
+                    .range(-10000.0..=10000.0)
+                    .max_decimals(1)
+                    .least_decimals(0)
+                    .name(tr!("Scale width")),
+            );
+            let b = ui.add(
+                crate::interface::Number::new(&mut sy)
+                    .suffix(" %")
+                    .speed(0.5)
+                    .range(-10000.0..=10000.0)
+                    .max_decimals(1)
+                    .least_decimals(0)
+                    .name(tr!("Scale height")),
+            );
             // The Scale lock (#304): view state, off by default. On, editing one axis scales
             // the other so the selection keeps its width:height proportion.
             let locked = app.scale_lock;
@@ -1707,29 +1756,54 @@ fn lines_to_fills_button(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// Swap… and a Craft value menu of the Library's paths, sorted without case, the current one checked: arrows,
+/// Home and End rove it and Escape returns to Swap…. Paths are document data, so an ampersand stays
+/// literal. A checked row still applies to the other instances when the selection is mixed.
+fn swap_menu<I: craft::behavior::value::Value>(
+    ui: &mut egui::Ui,
+    label: &str,
+    tip: &str,
+    mut paths: Vec<(I, String)>,
+    current: I,
+    mixed: bool,
+) -> Option<I> {
+    use craft::ui::contract::{Entry, Trigger};
+    use craft::ui::menu::Menu;
+
+    let button = ui.action(tr!("Swap…")).named(label).on_hover_text(tip);
+    paths.sort_by_cached_key(|(_, path)| path.to_lowercase());
+    let entries: Vec<_> = paths
+        .into_iter()
+        .map(|(id, path)| {
+            let checked = id == current;
+            Entry::new(id, craft::keymap::mnemonic::literal(&path)).checked(checked)
+        })
+        .collect();
+    let pick = crate::interface::menu_scope(ui, |ui| {
+        crate::interface::hang(Menu::new(label.to_owned()).values().opened_by(&button, Trigger::Press), ui, &button).pick(ui, &entries)
+    });
+    crate::interface::hung(ui, &button, &pick.response);
+    pick.picked.filter(|id| mixed || *id != current)
+}
+
 /// The bitmap a placed bitmap or bitmap fill shows, with Swap Bitmap (ADR 0053): another
 /// Library bitmap in its place, for every selected bitmap.
 fn bitmap_row(app: &mut App, ui: &mut egui::Ui, current: anicraft_engine::doc::BitmapId, differs: bool) {
     let name = app.s.doc.bitmap(current).map_or_else(|| tr!("missing bitmap").to_string(), |b| format!("{} · {}×{}", b.name, b.width, b.height));
-    let mut choices: Vec<(anicraft_engine::doc::BitmapId, String)> = app.s.doc.bitmaps.iter().map(|b| (b.id, app.s.doc.entry_path(anicraft_engine::doc::LibraryEntry::Item(LibraryItem::Bitmap(b.id))))).collect();
-    choices.sort_by_key(|(_, p)| p.to_lowercase());
+    let choices =
+        app.s.doc.bitmaps.iter().map(|b| (b.id, app.s.doc.entry_path(anicraft_engine::doc::LibraryEntry::Item(LibraryItem::Bitmap(b.id))))).collect();
     row_prose(ui, tr!("Bitmap"), |ui| {
         ui.caption(text(Type::Body, name));
-        ui.menu_button(tr!("Swap…"), |ui| {
-            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                for (id, path) in &choices {
-                    if ui.choice(*id == current, path.as_str()).clicked() {
-                        ui.close();
-                        if *id != current || differs {
-                            app.run("element.swap_bitmap", json!({"bitmap": id.0}));
-                        }
-                    }
-                }
-            });
-        })
-        .response
-        .on_hover_text(tr!("Show another bitmap from the Library here, keeping its position and transform"))
-        .set_name(tr!("Swap Bitmap"));
+        if let Some(id) = swap_menu(
+            ui,
+            tr!("Swap Bitmap"),
+            tr!("Show another bitmap from the Library here, keeping its position and transform"),
+            choices,
+            current,
+            differs,
+        ) {
+            app.run("element.swap_bitmap", json!({"bitmap": id.0}));
+        }
         mixed(ui, differs);
     });
 }
@@ -1884,35 +1958,52 @@ fn text_field_rows(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             if r.on_hover_text(tr!("The HTML export carries these characters' outlines in this field's font, so text a script sets looks the same in every browser. Left out, with a note in the export's report, when the font's licence doesn't allow embedding.")).changed() {
                 live(app, tr_noop!("Embed characters"), "text.field", json!({"embed": embed}));
             }
-            ui.menu_button(tr!("Add"), |ui| {
-                let sets: [(&str, String); 5] = [
-                    (tr!("Uppercase (A–Z)"), ('A'..='Z').collect()),
-                    (tr!("Lowercase (a–z)"), ('a'..='z').collect()),
-                    (tr!("Numerals (0–9)"), ('0'..='9').collect()),
-                    (tr!("Punctuation and space"), " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~".to_string()),
-                    (tr!("The characters in this text"), t.text.clone()),
-                ];
-                for (label, chars) in sets {
-                    if ui.action(label).clicked() {
-                        app.run("text.field", json!({"embed": format!("{}{}", f.embed, chars)}));
-                        ui.close();
+            use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
+            use craft::ui::menu::{Menu, MenuItem};
+
+            // A Craft menu: the first set takes the focus when it opens, the arrows, Home and End rove it.
+            let title = tr!("Add a set of characters to embed");
+            let add = ui.action(tr!("Add")).on_hover_text(title);
+            let menu = Menu::new(title).id(egui::Id::unique("anicraft.text.embed")).opened_by(&add, Trigger::Press);
+            let shown = crate::interface::menu_scope(ui, |ui| {
+                crate::interface::hang(menu, ui, &add).show(ui, |ui, _| {
+                    let sets: [(&str, String); 5] = [
+                        (tr!("Uppercase (A–Z)"), ('A'..='Z').collect()),
+                        (tr!("Lowercase (a–z)"), ('a'..='z').collect()),
+                        (tr!("Numerals (0–9)"), ('0'..='9').collect()),
+                        (tr!("Punctuation and space"), " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~".to_string()),
+                        (tr!("The characters in this text"), t.text.clone()),
+                    ];
+                    for (label, chars) in sets {
+                        if MenuItem::new(craft::keymap::mnemonic::literal(label)).show(ui).ran {
+                            app.run("text.field", json!({"embed": format!("{}{}", f.embed, chars)}));
+                        }
                     }
-                }
-                if !f.embed.is_empty() && ui.action(tr!("None")).on_hover_text(tr!("Embed nothing: the page draws changed text with the browser's fonts")).clicked() {
-                    app.run("text.field", json!({"embed": ""}));
-                    ui.close();
-                }
-            })
-            .response
-            .on_hover_text(tr!("Add a set of characters to embed"));
+                    if !f.embed.is_empty() {
+                        let clear = MenuItem::new(tr!("None")).show(ui);
+                        clear.response.on_hover_text(tr!("Embed nothing: the page draws changed text with the browser's fonts"));
+                        if clear.ran {
+                            app.run("text.field", json!({"embed": ""}));
+                        }
+                    }
+                })
+            });
+            crate::interface::hung(ui, &add, &shown.output.response);
         });
         if !f.embed.is_empty() {
-            ui.caption(text(Type::Caption, trn!("{n} character embedded in the HTML export", "{n} characters embedded in the HTML export", f.embed.chars().count())).color(T.text_faint));
+            ui.caption(
+                text(
+                    Type::Caption,
+                    trn!("{n} character embedded in the HTML export", "{n} characters embedded in the HTML export", f.embed.chars().count()),
+                )
+                .color(T.text_faint),
+            );
         }
     }
     if !f.variable.is_empty() {
         row(ui, tr!("Variable"), |ui| {
-            ui.caption(text(Type::Data, f.variable.as_str())).on_hover_text(tr!("Kept from the Animate document: an ActionScript 1.0 or 2.0 variable, which doesn't run here"));
+            ui.caption(text(Type::Data, f.variable.as_str()))
+                .on_hover_text(tr!("Kept from the Animate document: an ActionScript 1.0 or 2.0 variable, which doesn't run here"));
         });
     }
     ui.add_space(4.0);
@@ -1927,7 +2018,7 @@ fn instance_header(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
     if !many && kind != SymbolKind::Graphic {
         instance_name_row(app, ui, e);
     }
-    ui.label(text(Type::Body, tr!("Instance of: {name}", name = name)));
+    ui.caption(text(Type::Body, tr!("Instance of: {name}", name = name)));
     ui.push_id("prop_swap", |ui| swap_row(app, ui, symbol, m.symbol));
 }
 
@@ -1943,43 +2034,41 @@ fn instance_name_row(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc:
 
 fn symbol_type_row(app: &mut App, ui: &mut egui::Ui, symbol: anicraft_engine::doc::SymbolId, kind: SymbolKind, many: bool, mixed_kind: bool) {
     row_prose(ui, tr!("Type"), |ui| {
-        crate::interface::Picker::new("prop_symkind").width(crate::theme::fit(ui, 150.0)).selected_text(symbol_kind_label(kind)).show_ui(ui, |ui| {
-            for (k, id, tip) in [
-                (SymbolKind::MovieClip, "movie_clip", tr!("Plays its own timeline on a loop, from when it appears")),
-                (SymbolKind::Button, "button", tr!("Shows its Up frame")),
-                (SymbolKind::Graphic, "graphic", tr!("Keeps step with the timeline it is on (looping options below)")),
-            ] {
-                if ui.choice(kind == k, symbol_kind_label(k)).on_hover_text(tip).clicked() && (kind != k || mixed_kind) {
-                    // Every selected instance's symbol (ADR 0053), or just this one's.
-                    app.run("symbol.set_kind", if many { json!({"kind": id}) } else { json!({"symbol": symbol.0, "kind": id}) });
+        crate::interface::Picker::new("prop_symkind")
+            .width(crate::theme::fit(ui, 150.0))
+            .selected_text(symbol_kind_label(kind))
+            .show_ui(ui, |ui| {
+                for (k, id, tip) in [
+                    (SymbolKind::MovieClip, "movie_clip", tr!("Plays its own timeline on a loop, from when it appears")),
+                    (SymbolKind::Button, "button", tr!("Shows its Up frame")),
+                    (SymbolKind::Graphic, "graphic", tr!("Keeps step with the timeline it is on (looping options below)")),
+                ] {
+                    if ui.choice(kind == k, symbol_kind_label(k)).on_hover_text(tip).clicked() && (kind != k || mixed_kind) {
+                        // Every selected instance's symbol (ADR 0053), or just this one's.
+                        app.run("symbol.set_kind", if many { json!({"kind": id}) } else { json!({"symbol": symbol.0, "kind": id}) });
+                    }
                 }
-            }
-        })
-        .response
-        .set_name(tr!("Symbol type"));
+            })
+            .response
+            .set_name(tr!("Symbol type"));
         mixed(ui, mixed_kind);
     });
 }
 
 fn swap_row(app: &mut App, ui: &mut egui::Ui, current: anicraft_engine::doc::SymbolId, mixed_symbol: bool) {
-    let mut choices: Vec<(anicraft_engine::doc::SymbolId, String)> = app.s.doc.library.iter().map(|x| (x.id, app.s.doc.entry_path(anicraft_engine::doc::LibraryEntry::Item(LibraryItem::Symbol(x.id))))).collect();
-    choices.sort_by_key(|(_, p)| p.to_lowercase());
+    let choices =
+        app.s.doc.library.iter().map(|x| (x.id, app.s.doc.entry_path(anicraft_engine::doc::LibraryEntry::Item(LibraryItem::Symbol(x.id))))).collect();
     ui.allocate_ui_with_layout(vec2(ui.available_width(), ui.spacing().interact_size.y), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.menu_button(tr!("Swap…"), |ui| {
-            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                for (id, path) in &choices {
-                    if ui.choice(*id == current, path.as_str()).clicked() {
-                        ui.close();
-                        if *id != current || mixed_symbol {
-                            app.run("element.swap_symbol", json!({"symbol": id.0}));
-                        }
-                    }
-                }
-            });
-        })
-        .response
-        .on_hover_text(tr!("Show another symbol here, keeping position, colour effect, filters and name"))
-        .set_name(tr!("Swap Symbol"));
+        if let Some(id) = swap_menu(
+            ui,
+            tr!("Swap Symbol"),
+            tr!("Show another symbol here, keeping position, colour effect, filters and name"),
+            choices,
+            current,
+            mixed_symbol,
+        ) {
+            app.run("element.swap_symbol", json!({"symbol": id.0}));
+        }
         mixed(ui, mixed_symbol);
     });
 }
@@ -2246,8 +2335,10 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
                 }
             }
             ui.rule();
-            // Built-in presets can't be deleted: untick one to take it off this menu.
-            ui.menu_button(tr!("Built-in Presets"), |ui| {
+            // Built-in presets can't be deleted: untick one to take it off this menu. The three submenus are Craft
+            // submenu rows on egui's menu stack (EditorUi::submenu), as the stage menus' are; disabled with no presets of
+            // your own, as the egui rows were (Craft reads the host's disabled state, and a disabled row never opens).
+            ui.submenu(tr!("Built-in Presets"), |ui| {
                 ui.caption(text(Type::Caption, tr!("Untick one to hide it from this menu")));
                 for (name, _, listed) in &builtin {
                     let mut on = *listed;
@@ -2260,14 +2351,14 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
                 naming = Some((String::new(), None));
             }
             ui.add_enabled_ui(!presets.is_empty(), |ui| {
-                ui.menu_button(tr!("Rename Preset"), |ui| {
+                ui.submenu(tr!("Rename Preset"), |ui| {
                     for (name, _) in &presets {
                         if ui.action(name.as_str()).clicked() {
                             naming = Some((name.clone(), Some(name.clone())));
                         }
                     }
                 });
-                ui.menu_button(tr!("Delete Preset"), |ui| {
+                ui.submenu(tr!("Delete Preset"), |ui| {
                     for (name, _) in &presets {
                         if ui.action(name.as_str()).clicked() {
                             act = Some(FilterAct::Delete(name.clone()));
@@ -2398,30 +2489,41 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
                         act = Some(FilterAct::Move(i, drop_at(p.y)));
                     }
                 }
-                header.response.context_menu(|ui| {
-                    if ui.add_enabled(i > 0, crate::interface::Action::new(tr!("Move Up"))).clicked() {
-                        act = Some(FilterAct::Move(i, i - 1));
-                    }
-                    if ui.add_enabled(i + 1 < n, crate::interface::Action::new(tr!("Move Down"))).clicked() {
-                        act = Some(FilterAct::Move(i, i + 1));
-                    }
-                    ui.rule();
-                    if ui.action(if on { tr!("Turn Off") } else { tr!("Turn On") }).clicked() {
-                        act = Some(FilterAct::Enable(Some(i), !on));
-                    }
-                    if ui.action(tr!("Copy Filter")).clicked() {
-                        act = Some(FilterAct::Copy(Some(i)));
-                    }
-                    if ui.action(tr!("Remove Filter")).clicked() {
-                        act = Some(FilterAct::Remove(Some(i)));
-                    }
+                // The horizontal layout only senses hover, so its response never sees a secondary
+                // click. Anchor the menu on the grip (keyboard and accessibility requests) with the
+                // header's visible bounds, so a right-click anywhere on the header opens it.
+                use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
+                use craft::ui::menu::{Menu, MenuItem};
+                let mut opener = grip;
+                opener.rect = header.response.rect.intersect(ui.clip_rect());
+                crate::interface::menu_scope(ui, |ui| {
+                    Menu::context(craft::keymap::mnemonic::literal(fname), &opener).show(ui, |ui, _| {
+                        if MenuItem::new(tr!("Move Up")).enabled(i > 0).show(ui).ran {
+                            act = Some(FilterAct::Move(i, i - 1));
+                        }
+                        if MenuItem::new(tr!("Move Down")).enabled(i + 1 < n).show(ui).ran {
+                            act = Some(FilterAct::Move(i, i + 1));
+                        }
+                        ui.rule();
+                        if MenuItem::new(if on { tr!("Turn Off") } else { tr!("Turn On") }).show(ui).ran {
+                            act = Some(FilterAct::Enable(Some(i), !on));
+                        }
+                        if MenuItem::new(tr!("Copy Filter")).show(ui).ran {
+                            act = Some(FilterAct::Copy(Some(i)));
+                        }
+                        if MenuItem::new(tr!("Remove Filter")).show(ui).ran {
+                            act = Some(FilterAct::Remove(Some(i)));
+                        }
+                    })
                 });
                 if !open {
                     return;
                 }
                 let f = &mut entry.filter;
                 match f {
-                    Filter::Blur { blur_x, blur_y, quality } => blur_quality_rows(ui, FilterRows::Properties, fname, blur_x, blur_y, quality, &mut changed),
+                    Filter::Blur { blur_x, blur_y, quality } => {
+                        blur_quality_rows(ui, FilterRows::Properties, fname, blur_x, blur_y, quality, &mut changed)
+                    }
                     _ => {
                         effect_filter_rows(ui, FilterRows::Properties, fname, f, &mut changed);
                     }
@@ -4016,6 +4118,127 @@ pub(crate) fn library(app: &mut App, ui: &mut egui::Ui) {
 mod tests {
     use super::*;
 
+    /// H2: the Embed field's Add opens a Craft menu; Home, Down and Enter add the lowercase set once, as one undo step.
+    #[test]
+    fn embed_add_menu_roves_its_sets_and_adds_one_once() {
+        use egui::{Event, Key, Modifiers, PointerButton, Pos2};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+        app.open_panel(Some("embedfield"));
+        app.show_panel(crate::dock::Panel::Properties);
+        let screen = |events: Vec<Event>| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 1400.0))),
+            events,
+            ..Default::default()
+        };
+        let run = |app: &mut App, events: Vec<Event>| {
+            let mut out = ctx.run_ui(screen(events), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.expect("the accessibility tree")
+        };
+        let embed = |app: &App| {
+            app.s.selected_elements().iter().find_map(|(_, e)| match &e.kind {
+                ElementKind::Text(t) => t.field.as_ref().map(|f| f.embed.clone()),
+                _ => None,
+            })
+        };
+        let key = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        let focused = |t: &egui::accesskit::TreeUpdate| t.nodes.iter().find(|(id, _)| *id == t.focus).and_then(|(_, n)| n.label().map(str::to_owned));
+        for _ in 0..3 {
+            run(&mut app, Vec::new());
+        }
+        let t = run(&mut app, Vec::new());
+        let before = embed(&app).expect("the score field is selected");
+        assert_eq!(before, "Score: 0123456789");
+        let field =
+            t.nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Characters to embed")).and_then(|n| n.bounds()).expect("the Embed field");
+        let add = t
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .filter(|n| n.role() == egui::accesskit::Role::Button && n.label() == Some("Add"))
+            .filter_map(|n| n.bounds())
+            .find(|b| b.x0 >= field.x1 && b.y0 < field.y1 && b.y1 > field.y0)
+            .expect("Add beside the Embed field");
+        let at = Pos2::new(((add.x0 + add.x1) * 0.5) as f32, ((add.y0 + add.y1) * 0.5) as f32);
+        let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        run(&mut app, vec![Event::PointerMoved(at)]);
+        run(&mut app, vec![press(true)]);
+        run(&mut app, vec![press(false)]);
+        let t = run(&mut app, Vec::new());
+        assert!(craft::ui::runtime::overlay::top(&ctx).is_some(), "Add opened its menu");
+        assert!(t.nodes.iter().any(|(_, n)| n.label() == Some("Punctuation and space")), "the sets are rows");
+        run(&mut app, key(Key::Home));
+        let t = run(&mut app, Vec::new());
+        assert_eq!(focused(&t).as_deref(), Some("Uppercase (A–Z)"), "Home reaches the first set");
+        run(&mut app, key(Key::ArrowDown));
+        let t = run(&mut app, Vec::new());
+        assert_eq!(focused(&t).as_deref(), Some("Lowercase (a–z)"));
+        let steps = app.s.history_len();
+        run(&mut app, key(Key::Enter));
+        for _ in 0..3 {
+            run(&mut app, Vec::new());
+        }
+        // The field keeps each character once (anicraft_doc::embed_chars), so the set adds the letters "Score" lacks.
+        let lower: String = ('a'..='z').filter(|c| !before.contains(*c)).collect();
+        assert_eq!(embed(&app), Some(format!("{before}{lower}")), "the set was added once");
+        assert_eq!(app.s.history_len(), steps + 1, "one undo step");
+        assert!(craft::ui::runtime::overlay::top(&ctx).is_none(), "the menu closed");
+    }
+
+    /// Swap… in a bare pass: the menu's pick, and the accessibility tree.
+    fn swap_pass(ctx: &egui::Context, events: Vec<egui::Event>, mixed: bool) -> (Option<u64>, egui::accesskit::TreeUpdate) {
+        crate::interface::before_input(ctx, 1.0);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 600.0))), events, ..Default::default() };
+        let paths = vec![(1, "b".to_owned()), (2, "A & B".to_owned()), (3, "c".to_owned())];
+        let mut picked = None;
+        let mut out = ctx.run_ui(input, |ui| picked = swap_menu(ui, "Swap Symbol", "tip", paths.clone(), 2, mixed));
+        out.textures_delta.clear();
+        (picked, out.platform_output.accesskit_update.expect("swap accessibility"))
+    }
+
+    #[test]
+    fn swap_menus_rove_their_sorted_literal_paths_and_skip_the_current_one() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let key = |key: egui::Key| vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        let focused =
+            |tree: &egui::accesskit::TreeUpdate| tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label().map(str::to_owned));
+        for mixed in [false, true] {
+            swap_pass(&ctx, Vec::new(), mixed);
+            let (_, tree) = swap_pass(&ctx, Vec::new(), mixed);
+            let button =
+                tree.nodes.iter().find(|(_, n)| n.label() == Some("Swap Symbol")).and_then(|(_, n)| n.bounds()).expect("Swap… is named Swap Symbol");
+            let at = pos2(((button.x0 + button.x1) / 2.0) as f32, ((button.y0 + button.y1) / 2.0) as f32);
+            let press =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            swap_pass(&ctx, vec![egui::Event::PointerMoved(at), press(true)], mixed);
+            swap_pass(&ctx, vec![press(false)], mixed);
+            let (_, tree) = swap_pass(&ctx, Vec::new(), mixed);
+            assert!(craft::ui::runtime::overlay::top(&ctx).is_some(), "Swap… opened its menu");
+            let rows: Vec<&str> = tree.nodes.iter().filter_map(|(_, n)| n.label()).filter(|l| ["A & B", "b", "c"].contains(l)).collect();
+            assert_eq!(rows.len(), 3, "each path is a row, the ampersand kept: {rows:?}");
+            swap_pass(&ctx, key(egui::Key::End), mixed);
+            let (_, tree) = swap_pass(&ctx, Vec::new(), mixed);
+            assert_eq!(focused(&tree).as_deref(), Some("c"), "End reaches the last path");
+            swap_pass(&ctx, key(egui::Key::Home), mixed);
+            let (_, tree) = swap_pass(&ctx, Vec::new(), mixed);
+            assert_eq!(focused(&tree).as_deref(), Some("A & B"), "Home reaches the first, sorted without case");
+            let (picked, _) = swap_pass(&ctx, key(egui::Key::Enter), mixed);
+            let (later, _) = swap_pass(&ctx, Vec::new(), mixed);
+            let picked = picked.or(later);
+            // The current symbol is a no-op, unless the other selected instances show another one.
+            assert_eq!(picked, mixed.then_some(2), "mixed {mixed}");
+            for _ in 0..3 {
+                swap_pass(&ctx, Vec::new(), mixed);
+            }
+            assert!(craft::ui::runtime::overlay::top(&ctx).is_none(), "the menu closed");
+        }
+    }
+
     #[test]
     fn instance_properties_order_and_selection_actions() {
         fn labels(app: &mut App) -> Vec<String> {
@@ -4574,6 +4797,76 @@ mod tests {
         let unfold = find(&t, "Unfold Blur").expect("and it can be unfolded");
         let t = click(&mut run, &mut app, unfold);
         assert!(find(&t, "Blur blur X").is_some(), "unfolded: its values are back");
+    }
+
+    /// G3: a right-click on a filter's header (here on its name) opens its actions; Move Up is
+    /// offered below the first filter only and moves the filter once, as one undo step.
+    #[test]
+    fn a_right_click_on_a_filter_header_opens_its_actions() {
+        use egui::{Event, Modifiers, PointerButton, Pos2};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+        app.show_panel(crate::dock::Panel::Properties);
+        app.run("draw.rect", json!({"x": 10, "y": 10, "w": 100, "h": 50, "fill": "#ff0000", "stroke": null}));
+        app.run("edit.select_all", json!({}));
+        app.run("modify.convert_to_symbol", json!({"name": "Clip", "kind": "movie_clip"}));
+        app.run("element.set_filters", json!({"filters": [{"type": "blur"}, {"type": "glow"}]}));
+        let screen = |events: Vec<Event>| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 1400.0))),
+            events,
+            ..Default::default()
+        };
+        let run = |app: &mut App, events: Vec<Event>| {
+            let mut out = ctx.run_ui(screen(events), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.expect("the accessibility tree")
+        };
+        let bounds = |t: &egui::accesskit::TreeUpdate, label: &str| {
+            t.nodes.iter().map(|(_, n)| n).find(|n| n.label().is_some_and(|l| l.starts_with(label))).and_then(|n| n.bounds())
+        };
+        let centre = |b: egui::accesskit::Rect| Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+        let press = |at: Pos2, button: PointerButton, pressed: bool| Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
+        run(&mut app, Vec::new());
+        let t = run(&mut app, Vec::new());
+        // AccessKit includes clipped rows. Fold the first filter just as a user would to
+        // bring the second header into view before sending the secondary click.
+        let fold = centre(bounds(&t, "Fold Blur").expect("the first filter is expanded"));
+        run(&mut app, vec![Event::PointerMoved(fold)]);
+        run(&mut app, vec![press(fold, PointerButton::Primary, true)]);
+        run(&mut app, vec![press(fold, PointerButton::Primary, false)]);
+        let t = run(&mut app, Vec::new());
+        assert!(bounds(&t, "Unfold Blur").is_some());
+        let glow = bounds(&t, "Move Glow").expect("the second filter's grip");
+        let blur = bounds(&t, "Move Blur").expect("the first filter's grip");
+        assert!(blur.y0 < glow.y0, "blur first");
+        // On the header's name, right of the grip, eye and fold buttons: no control of its own there.
+        let on_name = centre(glow) + egui::vec2(90.0, 0.0);
+        run(&mut app, vec![Event::PointerMoved(on_name)]);
+        run(&mut app, vec![press(on_name, PointerButton::Secondary, true)]);
+        run(&mut app, vec![press(on_name, PointerButton::Secondary, false)]);
+        let t = run(&mut app, Vec::new());
+        let up = bounds(&t, "Move Up").expect("the header's actions opened");
+        assert!(bounds(&t, "Move Down").is_some() && bounds(&t, "Remove Filter").is_some(), "with the other actions");
+        let steps = app.s.history_len();
+        let at = centre(up);
+        run(&mut app, vec![Event::PointerMoved(at)]);
+        run(&mut app, vec![press(at, PointerButton::Primary, true)]);
+        run(&mut app, vec![press(at, PointerButton::Primary, false)]);
+        run(&mut app, Vec::new());
+        let mut t = run(&mut app, Vec::new());
+        assert_eq!(app.s.history_len(), steps + 1, "one undo step on activation");
+        // The menu must close without another activation.
+        for _ in 0..60 {
+            if bounds(&t, "Move Up").is_none() {
+                break;
+            }
+            t = run(&mut app, Vec::new());
+        }
+        assert!(bounds(&t, "Move Up").is_none(), "the menu closed");
+        assert_eq!(app.s.history_len(), steps + 1, "still one undo step after closing");
+        let (glow, blur) = (bounds(&t, "Move Glow").expect("glow grip"), bounds(&t, "Move Blur").expect("blur grip"));
+        assert!(glow.y0 < blur.y0, "glow moved above blur");
     }
 
     use crate::app::App;

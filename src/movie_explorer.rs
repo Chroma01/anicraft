@@ -15,6 +15,9 @@ use anicraft_engine::StateId;
 use anicraft_engine::doc::{LayerKind, SymbolKind};
 use anicraft_engine::explorer::{self, NodeKind, Options, Row, Show, Tree};
 use anicraft_engine::find::Scope;
+use craft::ui::choice::{Radio, RadioGroup};
+use craft::ui::contract::{Bind, Props as _, ShowContainer as _};
+use craft::ui::layout_components::Stack;
 use egui::{Key, Rect, Sense, Stroke, StrokeKind, Role, pos2, vec2};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -194,8 +197,14 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
                 changed |= ui.check(on, label).on_hover_text(tip).changed();
             }
             ui.rule();
-            changed |= ui.radio_value(&mut app.explorer.this_scene, false, tr!("All scenes")).changed();
-            changed |= ui.radio_value(&mut app.explorer.this_scene, true, tr!("This scene")).changed();
+            let before = app.explorer.this_scene;
+            RadioGroup::new(tr!("Scenes"), Bind::bound(&mut app.explorer.this_scene)).show(ui, |ui, _| {
+                Stack::new().show(ui, |ui, _| {
+                    crate::interface::radio(ui, Radio::new(false).label(tr!("All scenes")));
+                    crate::interface::radio(ui, Radio::new(true).label(tr!("This scene")));
+                });
+            });
+            changed |= app.explorer.this_scene != before;
             ui.rule();
             let mut defs = !app.explorer.hide_definitions;
             if ui.check(&mut defs, tr!("Symbol definitions")).on_hover_text(tr!("Every symbol in the Library, with what is inside it")).changed() {

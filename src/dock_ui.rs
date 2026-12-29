@@ -5,15 +5,20 @@
 //! The arrangement itself is `crate::dock` (pure, tested headless); this module only draws it
 //! and turns clicks and drags into changes of it. Each change is kept in the preferences.
 
-use crate::interface::EditorUi as _;
 use crate::a11y::{self, Region};
 use crate::app::App;
 use crate::dock::{Group, Layout, Panel, Place, Side, Target, Zone};
 use crate::icons::Icon;
 use crate::theme::{self, T, Type, font, text};
+use craft::behavior::IconId;
+use craft::keymap::mnemonic::literal;
+use craft::ui::buttons::IconButton;
+use craft::ui::contract::{Bind, Entry, PopupKind, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::menu::{Menu, MenuRow, menu_rows};
+use craft::ui::runtime::overlay;
 use egui::accesskit::Action;
 use egui::containers::panel::PanelState;
-use egui::{Id, Pos2, Rect, Sense, Stroke, StrokeKind, Role, pos2, vec2};
+use egui::{Id, Pos2, Rect, Role, Sense, Stroke, StrokeKind, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 
 /// A side dock's group header (the band look of Properties and the Library before docking).
@@ -140,6 +145,7 @@ pub(crate) enum Where {
 }
 
 /// What the dock's controls asked for this frame, applied once it has drawn.
+#[derive(Clone)]
 pub(crate) enum Act {
     Show(Panel),
     Fold(Panel),
@@ -589,8 +595,7 @@ fn grip(ui: &mut egui::Ui, r: Rect, across: bool, at: Where, layout: &Layout, ac
         ui.ctx().data_mut(|d| d.insert_temp(Id::unique("dock_drag_start"), Some(Drag::Panel(Panel::Tools))));
     }
     let resp = resp.on_hover_text(tr!("Drag to move the tools; click for more"));
-    egui::Popup::menu(&resp).show(|ui| panel_menu(ui, at, Panel::Tools, layout, acts));
-    resp.context_menu(|ui| panel_menu(ui, at, Panel::Tools, layout, acts));
+    panel_context(ui, &resp, at, Panel::Tools, layout, acts, resp.clicked());
 }
 
 /// One dock: its groups top to bottom (left and right) or side by side (top and bottom), with
@@ -851,7 +856,7 @@ pub(crate) fn tab_row(app: &mut App, ui: &mut egui::Ui, at: Where, tabs: &[Panel
         if r.clicked() {
             acts.push(Act::Show(*tab));
         }
-        r.context_menu(|ui| panel_menu(ui, at, *tab, layout, acts));
+        panel_context(ui, &r, at, *tab, layout, acts, false);
         if on {
             anchor = Some(r);
         }
@@ -898,7 +903,7 @@ fn tab_widget(ui: &mut egui::Ui, tab: Panel, r: Rect, shown: Rect, active: bool,
 
 /// What a tab's clicks and drags do: show its panel, fold (double-click), its menu (right-click),
 /// move it (drag). A `cut` name shows whole in the tooltip.
-fn tab_actions(ui: &egui::Ui, at: Where, tab: Panel, resp: &egui::Response, cut: bool, layout: &Layout, acts: &mut Vec<Act>) {
+fn tab_actions(ui: &mut egui::Ui, at: Where, tab: Panel, resp: &egui::Response, cut: bool, layout: &Layout, acts: &mut Vec<Act>) {
     if resp.drag_started() {
         ui.ctx().data_mut(|d| d.insert_temp(Id::unique("dock_drag_start"), Some(Drag::Panel(tab))));
     }
@@ -909,52 +914,65 @@ fn tab_actions(ui: &egui::Ui, at: Where, tab: Panel, resp: &egui::Response, cut:
     }
     let tip = if cut { format!("{}\n{}", crate::i18n::t(tab.label()), tab_tip(tab)) } else { tab_tip(tab).to_string() };
     let resp = resp.clone().on_hover_text(tip);
-    resp.context_menu(|ui| panel_menu(ui, at, tab, layout, acts));
+    panel_context(ui, &resp, at, tab, layout, acts, false);
 }
 
 /// The ≡ button at the end of a group's header: the shown panel's menu.
 pub(crate) fn menu_button(ui: &mut egui::Ui, at: Where, p: Panel, r: Rect, layout: &Layout, acts: &mut Vec<Act>) {
-    let resp = ui.interact(r, Id::unique(("dock_menu", p.id(), wkey(at))), Sense::click());
+    let id = Id::unique(("dock_menu", p.id(), wkey(at)));
     let name = tr!("{panel} panel menu", panel = crate::i18n::t(p.label()));
-    a11y::control(ui, &resp, Role::Button, &name, None);
-    let hot = resp.hovered() || resp.has_focus();
-    if resp.hovered() {
-        ui.painter().rect_filled(r, T.rc(), T.hover);
-    }
-    a11y::focus_ring(ui, &resp);
-    // Three short lines: the panel menu, as in other studios.
-    let c = r.center();
-    for dy in [-4.0, 0.0, 4.0] {
-        ui.painter().hline((c.x - 6.0)..=(c.x + 6.0), c.y + dy, Stroke::new(1.5, if hot { T.icon_hot } else { T.icon }));
-    }
-    let resp = resp.on_hover_text(tr!("Dock, float or close this panel"));
-    egui::Popup::menu(&resp).show(|ui| panel_menu(ui, at, p, layout, acts));
+    let button = IconButton::new(IconId::new("menu"))
+        .id(id)
+        .label(name.clone())
+        .popup(PopupKind::Menu)
+        .expanded(overlay::is_open(ui.ctx(), id.with("actions")))
+        .tooltip(tr!("Dock, float or close this panel"))
+        .show_at(ui, r);
+    let menu = Menu::new(name).id(id.with("actions")).opened_by(&button.response, Trigger::Press);
+    let shown = panel_menu(ui, crate::interface::hang(menu, ui, &button.response), at, p, layout, acts);
+    crate::interface::hung(ui, &button.response, &shown);
 }
 
-/// A panel's menu: dock it on any side, float it, stack it with another group or window, fold
-/// its group, collapse its dock to icons, close it (or its group or window). Everything a drag
-/// does, from the keyboard.
-pub(crate) fn panel_menu(ui: &mut egui::Ui, at: Where, p: Panel, layout: &Layout, acts: &mut Vec<Act>) {
-    let item = |ui: &mut egui::Ui, label: &str| {
-        let c = ui.action(label).clicked();
-        if c {
-            ui.close();
-        }
-        c
-    };
+/// A drag handle must finish its click before opening a menu. The tools grip
+/// and floating strip also open on a primary click, tabs only on context requests.
+pub(crate) fn panel_context(ui: &mut egui::Ui, opener: &egui::Response, at: Where, p: Panel, layout: &Layout, acts: &mut Vec<Act>, clicked: bool) {
+    use craft::ui::contract::overlay::Opener;
+    let id = opener.id.with(("panel_actions", wkey(at), p.id()));
+    let requested = crate::interface::context_requested(opener) || Opener::context_release_at(opener).is_some();
+    let mut open = clicked || requested || ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    if open {
+        let menu = Menu::context(crate::i18n::t(p.label()), opener).id(id).open(Bind::bound(&mut open));
+        let _ = panel_menu(ui, menu, at, p, layout, acts);
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+}
+
+/// Returns the menu's response (its placed rect while it shows).
+fn panel_menu(ui: &mut egui::Ui, menu: Menu<'_>, at: Where, p: Panel, layout: &Layout, acts: &mut Vec<Act>) -> egui::Response {
+    let picked = crate::interface::menu_scope(ui, |ui| menu.show(ui, |ui, _| menu_rows(ui, &panel_rows(at, p, layout))));
+    if let Some(action) = picked.inner.flatten() {
+        acts.push(action);
+    }
+    picked.output.response
+}
+
+/// The same typed commands for the header, tab, grip and collapsed icon.
+fn panel_rows(at: Where, p: Panel, layout: &Layout) -> Vec<MenuRow<Act>> {
+    let mut rows = Vec::new();
+    let item = |action, label: &str| MenuRow::Entry(Entry::new(action, literal(label)));
     for s in Side::ALL {
         let here = match at {
             Where::Docked { side, tabs, .. } => side == s && tabs == 1,
             Where::Bar(side) => side == s,
             Where::Floating { .. } => false,
         };
-        if !here && item(ui, crate::i18n::t(s.label())) {
-            acts.push(Act::Move(p, if p == Panel::Tools { Target::Bar(s) } else { Target::Split { side: s, before: None } }));
+        if !here {
+            let target = if p == Panel::Tools { Target::Bar(s) } else { Target::Split { side: s, before: None } };
+            rows.push(item(Act::Move(p, target), crate::i18n::t(s.label())));
         }
     }
-    let alone = matches!(at, Where::Floating { tabs: 1, .. });
-    if !alone && item(ui, tr!("Float in a Window")) {
-        acts.push(Act::Move(p, Target::Float(None)));
+    if !matches!(at, Where::Floating { tabs: 1, .. }) {
+        rows.push(item(Act::Move(p, Target::Float(None)), tr!("Float in a Window")));
     }
     // Stack with another group or window: the keyboard's way to make tabs.
     let mut others: Vec<(Panel, String)> = Vec::new();
@@ -975,44 +993,31 @@ pub(crate) fn panel_menu(ui: &mut egui::Ui, at: Where, p: Panel, layout: &Layout
         }
     }
     if !others.is_empty() {
-        ui.menu_button(tr!("Stack With"), |ui| {
-            for (with, name) in &others {
-                if item(ui, name) {
-                    acts.push(Act::Move(p, Target::Stack(*with)));
-                }
-            }
-        });
+        let targets = others.into_iter().map(|(with, name)| item(Act::Move(p, Target::Stack(with)), &name)).collect();
+        rows.push(MenuRow::Submenu(tr!("Stack With").into(), targets));
     }
     match at {
         Where::Docked { side, folded, .. } => {
-            if side.stacks() && item(ui, if folded { tr!("Unfold Group") } else { tr!("Fold Group") }) {
-                acts.push(Act::Fold(p));
+            if side.stacks() {
+                rows.push(item(Act::Fold(p), if folded { tr!("Unfold Group") } else { tr!("Fold Group") }));
             }
             let collapsed = layout.zone(side).collapsed;
-            if item(ui, if collapsed { tr!("Expand the Dock") } else { tr!("Collapse the Dock to Icons") }) {
-                acts.push(Act::Collapse(side, !collapsed));
-            }
+            rows.push(item(Act::Collapse(side, !collapsed), if collapsed { tr!("Expand the Dock") } else { tr!("Collapse the Dock to Icons") }));
         }
         Where::Floating { window, tabs } => {
-            if item(ui, tr!("Dock")) {
-                acts.push(if tabs > 1 { Act::DockBackWindow(window) } else { Act::DockBack(p) });
-            }
+            rows.push(item(if tabs > 1 { Act::DockBackWindow(window) } else { Act::DockBack(p) }, tr!("Dock")));
         }
         Where::Bar(_) => {}
     }
-    ui.rule();
-    // "?": the panel's section of the user guide (ADR 0096), as in other studios' panel menus.
-    if item(ui, &tr!("? Help for {panel}", panel = crate::i18n::t(p.label()))) {
-        acts.push(Act::Help(p));
-    }
-    if item(ui, &tr!("Close {panel}", panel = crate::i18n::t(p.label()))) {
-        acts.push(Act::Close(p));
-    }
+    rows.push(Entry::separator().into());
+    rows.push(item(Act::Help(p), &tr!("? Help for {panel}", panel = crate::i18n::t(p.label()))));
+    rows.push(item(Act::Close(p), &tr!("Close {panel}", panel = crate::i18n::t(p.label()))));
     match at {
-        Where::Docked { tabs, .. } if tabs > 1 && item(ui, tr!("Close Tab Group")) => acts.push(Act::CloseGroup(p)),
-        Where::Floating { window, tabs } if tabs > 1 && item(ui, tr!("Close Window")) => acts.push(Act::CloseWindow(window)),
+        Where::Docked { tabs, .. } if tabs > 1 => rows.push(item(Act::CloseGroup(p), tr!("Close Tab Group"))),
+        Where::Floating { window, tabs } if tabs > 1 => rows.push(item(Act::CloseWindow(window), tr!("Close Window"))),
         _ => {}
     }
+    rows
 }
 
 /// The shown panel's contents, wherever it is.
@@ -1164,7 +1169,7 @@ fn strip(app: &mut App, ui: &mut egui::Ui, side: Side, zone: &Zone, layout: &Lay
                     acts.push(Act::Flyout(if open { None } else { Some(*p) }));
                 }
                 let at_menu = Where::Docked { side, folded: g.folded, tabs: g.tabs.len() };
-                resp.context_menu(|ui| panel_menu(ui, at_menu, *p, layout, acts));
+                panel_context(ui, &resp, at_menu, *p, layout, acts, false);
                 // Ctrl+F6 lands on the strip's first icon (an open flyout is its panel's stop).
                 if Some(*p) == first && flyout != Some(*p) {
                     a11y::anchor(ui, region(*p), area, &resp);
@@ -1228,7 +1233,7 @@ fn flyout(app: &mut App, ctx: &egui::Context, auto: (f32, f32), layout: &Layout,
         ui.allocate_rect(rect, Sense::hover());
     });
     // Esc closes it (after a drag's own Esc), focus going back to its icon.
-    let popup = egui::Popup::is_any_open(ctx) || app.tool_flyout.dismissed_here(ctx);
+    let popup = egui::Popup::is_any_open(ctx) || overlay::top(ctx).is_some() || app.tool_flyout.dismissed_here(ctx);
     let text_escape = app.s.array_preview_active() && crate::array_panel::text_had_escape(ctx);
     if app.dock_view.drag.is_none() && !popup && !text_escape && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         acts.push(Act::Flyout(None));

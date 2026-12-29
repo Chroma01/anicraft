@@ -157,10 +157,18 @@ pub fn popup_for(ui: &egui::Ui, anchor: &Response, popup: Id, paint: Option<&Pai
     }
     let mut edit = None;
     // A click on the stage while this is open picks a colour there (the picker's eyedropper).
-    egui::Popup::menu(anchor).id(popup).close_behavior(crate::colour::close_behavior(ui.ctx())).show(|ui| {
+    let shown = egui::Popup::menu(anchor).id(popup).close_behavior(crate::colour::close_behavior(ui.ctx())).show(|ui| {
         crate::colour::name_popup(ui, tr!("Fill colour picker"));
         edit = fill_picker(ui, popup, paint, bitmaps);
     });
+    // A tap that reached the stage and closed the popup in one frame still picks, as the stroke's
+    // picker does (`crate::colour::popup_for`). Only a solid fill shows the picker that takes it.
+    if shown.is_none()
+        && let Some(Paint::Solid(c)) = paint
+        && let Some(p) = crate::colour::take_picked(ui.ctx(), popup)
+    {
+        edit = Some(FillEdit::Solid([p[0], p[1], p[2], bytes(*c)[3]]));
+    }
     edit
 }
 
@@ -985,5 +993,43 @@ mod tests {
             other => panic!("expected radial fill after changing overflow, got {other:?}"),
         }
         assert_eq!(app.s.style.fill_paint().stops().map(<[_]>::len), Some(original.len() + 1), "an option alone carries the stops to the swatch");
+    }
+
+    /// A stage press can close the picker in the same frame that it supplies a colour. Apply it once and preserve alpha.
+    #[test]
+    fn a_stage_pick_that_closes_the_fill_picker_in_one_frame_still_sets_a_solid_fill() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let popup = Id::unique("fill_picker_one_frame");
+        let frame = |ctx: &egui::Context, paint: Option<&Paint>| -> Option<FillEdit> {
+            let mut edit = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let anchor = ui.button("Fill");
+                edit = popup_for(ui, &anchor, popup, paint, &[]);
+            });
+            out.textures_delta.clear();
+            edit
+        };
+        let solid = Paint::Solid(Rgba::new(0.2, 0.4, 0.6, 128.0 / 255.0));
+        frame(&ctx, Some(&solid));
+        egui::Popup::open_id(&ctx, popup);
+        assert_eq!(frame(&ctx, Some(&solid)), None, "showing the picker changes nothing");
+        assert_eq!(crate::colour::picking(&ctx), Some(popup), "the open fill picker is the stage's eyedropper");
+        // The click on the stage closed the popup in the frame the stage sampled the colour.
+        egui::Popup::close_id(&ctx, popup);
+        crate::colour::pick_from_stage(&ctx, popup, [200, 100, 50]);
+        assert_eq!(frame(&ctx, Some(&solid)), Some(FillEdit::Solid([200, 100, 50, 128])), "the fill takes the pick, alpha kept");
+        assert_eq!(frame(&ctx, Some(&solid)), None, "taken once");
+        // No fill: the closed picker leaves it, and the colour does not turn up later.
+        egui::Popup::open_id(&ctx, popup);
+        frame(&ctx, None);
+        egui::Popup::close_id(&ctx, popup);
+        crate::colour::pick_from_stage(&ctx, popup, [1, 2, 3]);
+        assert_eq!(frame(&ctx, None), None, "no fill stays no fill");
+        for _ in 0..3 {
+            frame(&ctx, None);
+        }
+        assert_eq!(frame(&ctx, Some(&solid)), None, "a colour never collected is dropped");
+        assert!(!egui::Popup::is_id_open(&ctx, popup), "nothing reopened the picker");
     }
 }

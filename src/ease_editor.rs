@@ -535,12 +535,14 @@ fn graph(app: &mut App, ed: &mut EaseEditor, ui: &mut egui::Ui, ease: &Easing) {
     let w = ui.available_width().max(320.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, GRAPH_H), Sense::click_and_drag());
     ed.graph = Some(resp.id);
+    if resp.clicked() || resp.drag_started() {
+        resp.request_focus();
+    }
     // While the graph has focus the arrows move the picked point, not focus.
     if resp.has_focus() {
         let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
         ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, filter));
     }
-    a11y::surface(ui, &resp, &tr!("Ease curve, {count} points. [ and ] pick a point, the arrows move it, S makes it smooth or a corner, + adds one, Delete removes it", count = pts.len()));
     let (lo, hi) = match ed.drag {
         Some(Drag::Point { lo, hi, .. } | Drag::Handle { lo, hi, .. }) => (lo, hi),
         None => value_range(&curve, ease),
@@ -672,7 +674,18 @@ fn graph(app: &mut App, ed: &mut EaseEditor, ui: &mut egui::Ui, ease: &Easing) {
         app.run("ease.delete_point", ed.with(json!({"index": i})));
         ed.selected = None;
     }
-    resp.on_hover_text_at_pointer(tr!("Click the curve to add a point. Drag a point or handle; double-click a point for smooth or corner, right-click to delete it."));
+    // The surface draws its focus ring inside the plot, above its opaque fill.
+    a11y::surface(
+        ui,
+        &resp,
+        &tr!(
+            "Ease curve, {count} points. [ and ] pick a point, the arrows move it, S makes it smooth or a corner, + adds one, Delete removes it",
+            count = pts.len()
+        ),
+    );
+    resp.on_hover_text_at_pointer(tr!(
+        "Click the curve to add a point. Drag a point or handle; double-click a point for smooth or corner, right-click to delete it."
+    ));
 }
 
 /// The graph's keys, while it has the keyboard (taken before the app's shortcuts, so Delete
@@ -761,6 +774,40 @@ mod tests {
 
     fn points(app: &App) -> usize {
         app.ease.as_ref().and_then(|ed| ease_now(app, ed)).map_or(0, |e| e.to_custom().points().len())
+    }
+
+    #[test]
+    fn selecting_an_ease_point_gives_the_graph_the_next_arrow() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        app.open_panel(Some("ease"));
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        let ed = app.ease.as_ref().unwrap();
+        let id = ed.graph.unwrap();
+        let rect = ctx.read_response(id).unwrap().rect;
+        let ease = ease_now(&app, ed).unwrap();
+        let curve = ease.to_custom();
+        let (lo, hi) = value_range(&curve, &ease);
+        let view = View { inner: Rect::from_min_max(rect.min + vec2(PAD_X, PAD_Y), rect.max - vec2(PAD_Y, PAD_Y)), lo, hi };
+        let index = 2;
+        assert_ne!(ed.selected, Some(index));
+        let point = curve.points()[index].at;
+        let pos = view.at(point.x, point.y);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }],
+            );
+        }
+        assert_eq!(app.ease.as_ref().unwrap().selected, Some(index));
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        frame(&ctx, &mut app, vec![key(Key::ArrowUp)]);
+        let moved = ease_now(&app, app.ease.as_ref().unwrap()).unwrap().to_custom().points()[index].at;
+        assert!(moved.y > point.y && moved.x == point.x);
     }
 
     #[test]

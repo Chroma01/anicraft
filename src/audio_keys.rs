@@ -17,6 +17,10 @@ use crate::theme::{self, FORM_LABEL_DIALOG, T, TARGET, Type, font, form_row, tex
 use anicraft_engine::cmds_audio_keys::{self as keys, DEFAULT_SMOOTHING, DEFAULT_THRESHOLD, KeyProperty, LevelSettings, MAX_STEP, Output, Source};
 use anicraft_engine::doc::audio::analysis::{Channel, LipOptions, MAX_HOLD, MAX_SMOOTHING, Viseme};
 use anicraft_engine::doc::{Element, ElementKind, LayerKind, Symbol, SymbolKind};
+use craft::ui::choice::{Radio, RadioGroup};
+use craft::ui::contract::{Bind, Entry, Gap, Props as _, Show as _, ShowContainer as _};
+use craft::ui::layout_components::Stack;
+use craft::ui::pickers::Select;
 use egui::{Align2, Key, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 
@@ -406,19 +410,13 @@ fn draw_graph(ui: &mut egui::Ui, d: &Dialog, g: &Graph) -> Option<u32> {
 /// A drop-down of `(id, name)` choices, told apart from the dialog's others by `widget`; the id
 /// picked.
 fn choice(ui: &mut egui::Ui, widget: &str, name: &str, current: u64, list: &[(u64, String)], tip: &str) -> Option<u64> {
-    let mut picked = None;
-    let shown = list.iter().find(|(id, _)| *id == current).map_or_else(String::new, |(_, n)| n.clone());
-    crate::interface::Picker::new(egui::Id::unique(("audio_keys_choice", widget))).width(theme::fit(ui, 220.0)).selected_text(text(Type::Body, shown)).show_ui(ui, |ui| {
-        for (id, n) in list {
-            if ui.choice(*id == current, text(Type::Body, n.clone())).clicked() && *id != current {
-                picked = Some(*id);
-            }
-        }
-    })
-    .response
-    .on_hover_text(tip)
-    .set_name(name);
-    picked
+    // A typed Craft select (restored from the pre-rebase port, fb6a8ab1): its listbox options are the entries, the
+    // field keeps the focus and Escape closes the list without a change.
+    let entries: Vec<_> = list.iter().map(|(id, label)| Entry::new(*id, label.clone())).collect();
+    let mut picked = current;
+    let (_, rect) = ui.allocate_space(vec2(theme::fit(ui, 220.0), TARGET));
+    Select::new(name.to_owned(), Bind::bound(&mut picked), &entries).id_salt(("audio_keys_choice", widget)).tooltip(tip.to_owned()).show_at(ui, rect);
+    (picked != current).then_some(picked)
 }
 
 /// The dialog, when open.
@@ -590,23 +588,25 @@ fn retargeted(app: &mut App) {
 fn key_settings(ui: &mut egui::Ui, d: &mut Dialog, stereo: bool, symbol_frames: Option<u32>) -> bool {
     let mut changed = false;
     form_row(ui, FORM_LABEL_DIALOG, tr!("Property"), |ui| {
-        crate::interface::Picker::new("audio_keys_property").width(theme::fit(ui, 160.0)).selected_text(text(Type::Body, crate::i18n::t(d.set.property.label()))).show_ui(ui, |ui| {
-            for p in KeyProperty::ALL {
-                // A first frame is a graphic symbol's.
-                let fits = p != KeyProperty::FirstFrame || symbol_frames.is_some();
-                let r = ui.add_enabled(fits, crate::interface::Action::choice(p == d.set.property, text(Type::Body, crate::i18n::t(p.label())))).on_disabled_hover_text(tr!("The object is not an instance of a graphic symbol"));
-                if r.clicked() && p != d.set.property {
-                    d.set.property = p;
-                    (d.set.min, d.set.max) = p.defaults();
-                    if p == KeyProperty::FirstFrame {
-                        d.set.max = symbol_frames.map_or(1.0, |n| (n - 1) as f32);
-                    }
-                    changed = true;
-                }
+        // A first frame is a graphic symbol's: offered, disabled with the reason, for any other object.
+        let entries = KeyProperty::ALL.map(|p| {
+            let entry = Entry::new(p, crate::i18n::t(p.label()));
+            if p == KeyProperty::FirstFrame && symbol_frames.is_none() {
+                entry.disabled_reason(tr!("The object is not an instance of a graphic symbol"))
+            } else {
+                entry
             }
-        })
-        .response
-        .set_name(tr!("Property the sound drives"));
+        });
+        let previous = d.set.property;
+        let (id, rect) = ui.allocate_space(vec2(theme::fit(ui, 160.0), TARGET));
+        Select::new(tr!("Property the sound drives"), Bind::bound(&mut d.set.property), &entries).id(id).show_at(ui, rect);
+        if d.set.property != previous {
+            (d.set.min, d.set.max) = d.set.property.defaults();
+            if d.set.property == KeyProperty::FirstFrame {
+                d.set.max = symbol_frames.map_or(1.0, |n| n.saturating_sub(1) as f32);
+            }
+            changed = true;
+        }
     });
     let p = d.set.property;
     let r = p.range();
@@ -647,16 +647,11 @@ fn key_settings(ui: &mut egui::Ui, d: &mut Dialog, stereo: bool, symbol_frames: 
     });
     if stereo {
         form_row(ui, FORM_LABEL_DIALOG, tr!("Channel"), |ui| {
-            crate::interface::Picker::new("audio_keys_channel").width(theme::fit(ui, 160.0)).selected_text(text(Type::Body, crate::i18n::t(d.set.channel.label()))).show_ui(ui, |ui| {
-                for c in Channel::ALL {
-                    if ui.choice(c == d.set.channel, text(Type::Body, crate::i18n::t(c.label()))).clicked() && c != d.set.channel {
-                        d.set.channel = c;
-                        changed = true;
-                    }
-                }
-            })
-            .response
-            .set_name(tr!("Channel measured"));
+            let entries = Channel::ALL.map(|c| Entry::new(c, crate::i18n::t(c.label())));
+            let previous = d.set.channel;
+            let (id, rect) = ui.allocate_space(vec2(theme::fit(ui, 160.0), TARGET));
+            Select::new(tr!("Channel measured"), Bind::bound(&mut d.set.channel), &entries).id(id).show_at(ui, rect);
+            changed |= previous != d.set.channel;
         });
     }
     form_row(ui, FORM_LABEL_DIALOG, tr!("Key every"), |ui| {
@@ -664,15 +659,21 @@ fn key_settings(ui: &mut egui::Ui, d: &mut Dialog, stereo: bool, symbol_frames: 
         changed |= r.on_hover_text(tr!("1 keys every frame that changes; 2 animates on twos, and so on")).changed();
     });
     form_row(ui, FORM_LABEL_DIALOG, tr!("Write"), |ui| {
-        ui.vertical(|ui| {
-            changed |= ui.radio_value(&mut d.motion, false, tr!("Keyframes")).on_hover_text(tr!("A keyframe on the layer wherever the value changes, as if you had set each by hand")).changed();
-            let curve = ui.add_enabled(p != KeyProperty::FirstFrame, egui::RadioButton::new(d.motion, tr!("Motion tween curve")));
-            let curve = curve.on_hover_text(tr!("The property's curve in the motion tween on the span (one is made for a lone object): the span stays whole, and the Motion Editor shows the curve")).on_disabled_hover_text(tr!("A symbol's first frame is set with keyframes"));
-            if curve.clicked() && !d.motion {
-                d.motion = true;
-                changed = true;
-            }
+        let previous = d.motion;
+        RadioGroup::new(tr!("Write"), Bind::bound(&mut d.motion)).show(ui, |ui, _| {
+            // Production's radios one under another: a 28 pt row and the 6 pt item spacing (Craft's Stack gap).
+            Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
+                let first = crate::interface::radio(ui, Radio::new(false).label(tr!("Keyframes"))).on_hover_text(tr!("A keyframe on the layer wherever the value changes, as if you had set each by hand"));
+                if first.clicked() {
+                    crate::interface::focus(&first);
+                }
+                let curve = crate::interface::radio(ui, Radio::new(true).label(tr!("Motion tween curve")).enabled(p != KeyProperty::FirstFrame)).on_hover_text(tr!("The property's curve in the motion tween on the span (one is made for a lone object): the span stays whole, and the Motion Editor shows the curve")).on_disabled_hover_text(tr!("A symbol's first frame is set with keyframes"));
+                if curve.clicked() {
+                    crate::interface::focus(&curve);
+                }
+            });
         });
+        changed |= previous != d.motion;
     });
     changed
 }
@@ -948,5 +949,145 @@ mod tests {
         assert_eq!(params(&d), json!({"sound_layer": 1, "sound_frame": 0, "layer": 2, "element": 3, "property": "alpha", "min": 0.0f32, "max": 100.0f32, "threshold": 0.99f32, "smoothing": 24, "channel": "left", "step": 1, "output": "motion"}));
         let d = Dialog { kind: Kind::Lips, mouths: Some([0, 1, 2, 3, 4]), element: None, ..d };
         assert_eq!(params(&d), json!({"sound_layer": 1, "sound_frame": 0, "layer": 2, "threshold": 0.99f32, "hold": 1, "mouths": {"rest": 0, "open": 1, "wide": 2, "round": 3, "closed": 4}}));
+    }
+
+    /// A first frame is a graphic symbol's: for any other object (the square) the property list still offers First
+    /// frame, disabled, with the reason (production: a disabled row with the reason on hover; the Craft select: an entry
+    /// with a disabled reason, its tooltip and accessible description). Pressing it changes nothing.
+    #[test]
+    fn first_frame_is_offered_disabled_with_its_reason_for_an_object_that_is_not_a_graphic_symbol() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let (mut app, _) = app(&ctx, "first-frame");
+        open(&mut app, Kind::Keys);
+        let before = app.audio_keys.as_ref().map(|d| d.set.property).expect("the dialog opens on the square");
+        assert_ne!(before, KeyProperty::FirstFrame);
+        let mut t = 1.0;
+        let mut pass = |app: &mut App, events: Vec<Event>| {
+            t += 0.1;
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| show(app, ui.ctx()));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let centre = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str| {
+            nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+        };
+        let press = |at, pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        pass(&mut app, Vec::new());
+        let nodes = pass(&mut app, Vec::new());
+        let field = centre(&nodes, "Property the sound drives").expect("the property select is named");
+        pass(&mut app, vec![Event::PointerMoved(field), press(field, true)]);
+        pass(&mut app, vec![press(field, false)]);
+        pass(&mut app, Vec::new());
+        let nodes = pass(&mut app, Vec::new());
+        let option =
+            |label: &str| nodes.iter().find(|(_, n)| n.label() == Some(label) && n.bounds().is_some_and(|b| b.y1 > b.y0)).map(|(_, n)| n.clone());
+        let first = option("First frame").expect("First frame is offered in the open list");
+        assert!(first.is_disabled(), "First frame is disabled for an object that is not a graphic symbol");
+        assert_eq!(first.description(), Some("The object is not an instance of a graphic symbol"), "and says why");
+        let rotation = option("Rotation").expect("Rotation is offered");
+        assert!(!rotation.is_disabled(), "the other properties are enabled");
+        let at = first.bounds().map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)).expect("First frame has a box");
+        pass(&mut app, vec![Event::PointerMoved(at), press(at, true)]);
+        pass(&mut app, vec![press(at, false)]);
+        pass(&mut app, Vec::new());
+        assert_eq!(app.audio_keys.as_ref().map(|d| d.set.property), Some(before), "pressing the disabled First frame changes nothing");
+    }
+
+    /// A screen reader can target an option from the previous frame. Only an open list may accept it.
+    #[test]
+    fn property_options_take_access_clicks_only_while_open() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
+        #[derive(Debug, Copy, Clone)]
+        enum Dismiss {
+            None,
+            Field,
+            Escape,
+        }
+        for close in [Dismiss::None, Dismiss::Field, Dismiss::Escape] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let (mut app, _) = app(&ctx, "audio-property");
+            open(&mut app, Kind::Keys);
+            let before = app.audio_keys.as_ref().map(|d| d.set.property).expect("the dialog opens on the square");
+            assert_eq!(before, KeyProperty::Scale, "the dialog starts on Scale");
+            let mut t = 1.0;
+            let mut pass = |app: &mut App, events: Vec<Event>| {
+                t += 1.0 / 60.0;
+                crate::interface::before_input(&ctx, 1.0);
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| show(app, ui.ctx()));
+                out.textures_delta.clear();
+                out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+            };
+            let centre = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str| {
+                nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            };
+            let press = |at, pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            pass(&mut app, Vec::new());
+            let nodes = pass(&mut app, Vec::new());
+            let field = centre(&nodes, "Property the sound drives").expect("the property select is named");
+            pass(&mut app, vec![Event::PointerMoved(field), press(field, true)]);
+            pass(&mut app, vec![press(field, false)]);
+            for _ in 0..15 {
+                pass(&mut app, Vec::new());
+            }
+            let nodes = pass(&mut app, Vec::new());
+            let rotation = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("Rotation") && n.bounds().is_some_and(|b| b.y1 > b.y0))
+                .map(|(id, _)| *id)
+                .expect("Rotation is offered in the open list");
+            match close {
+                Dismiss::None => (),
+                Dismiss::Field => {
+                    pass(&mut app, vec![press(field, true)]);
+                    pass(&mut app, vec![press(field, false)]);
+                }
+                Dismiss::Escape => {
+                    pass(
+                        &mut app,
+                        vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
+                    );
+                }
+            }
+            pass(&mut app, Vec::new());
+            pass(
+                &mut app,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: rotation,
+                    data: None,
+                })],
+            );
+            for _ in 0..60 {
+                pass(&mut app, Vec::new());
+            }
+            let expected = if matches!(close, Dismiss::None) { KeyProperty::Rotation } else { before };
+            assert_eq!(app.audio_keys.as_ref().map(|d| d.set.property), Some(expected), "dismissal by {close:?}");
+        }
     }
 }

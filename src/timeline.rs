@@ -1194,7 +1194,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.run("layer.set_onion", json!({"layer": layer.id.0}));
             }
             // Opacity (ADR 0111, #279): one click for the usual values; any other in Properties.
-            ui.menu_button(tr!("Opacity"), |ui| {
+            ui.submenu(tr!("Opacity"), |ui| {
                 let now = (layer.shown_opacity() * 100.0).round() as u32;
                 for o in [100u32, 75, 50, 25, 0] {
                     if menus::check_item(ui, &format!("{o} %"), now == o, true) {
@@ -1202,7 +1202,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             });
-            ui.menu_button(tr!("Layer Height"), |ui| {
+            ui.submenu(tr!("Layer Height"), |ui| {
                 for h in 1..=anicraft_engine::doc::MAX_LAYER_HEIGHT {
                     if menus::check_item(ui, &format!("{} %", u32::from(h) * 100), layer.height() == h, true) {
                         app.run("layer.set_height", json!({"layer": layer.id.0, "height": u32::from(h) * 100}));
@@ -1215,7 +1215,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
             // Layer parenting (ADR 0113): the layer follows the object on its parent layer.
             if layer.can_follow() {
-                ui.menu_button(tr!("Parent"), |ui| crate::parenting::menu(app, ui, layer.id));
+                ui.submenu(tr!("Parent"), |ui| crate::parenting::menu(app, ui, layer.id));
             }
             ui.rule();
             // Layer type, as check items: Mask (masks the layer below) and Masked.
@@ -1679,7 +1679,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     menus::cmd_item(app, ui, "timeline.remove_tween");
                 }
             }
-            ui.separator();
+            ui.rule();
             for id in ["timeline.insert_frame", "timeline.remove_frame", "timeline.insert_keyframe", "timeline.insert_blank_keyframe", "timeline.clear_keyframe"] {
                 menus::cmd_item(app, ui, id);
             }
@@ -1693,7 +1693,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let here = app.s.active_layer().and_then(|l| l.keyframe_at(app.s.frame));
             // A sound on these frames: cut it at the playhead, or shape it (ADR 0039, 0140).
             if here.is_some_and(|k| k.sound.is_some()) {
-                ui.separator();
+                ui.rule();
                 menus::cmd_item(app, ui, "sound.split");
                 if ui.action(tr!("Edit Envelope…")).clicked() {
                     crate::envelope::open(app);
@@ -2304,7 +2304,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
             // A playhead on an empty cell past the last frame (a click there, #567) is shown as
             // it is: clamping it into the range would count as an edit and pull the playhead back,
             // dropping the cell's selection.
-            ui.add(crate::interface::Number::new(&mut go).range(1..=app.s.frame_count().max(1)).speed(0.25))
+            ui.add(crate::interface::Number::new(&mut go).range(1..=app.s.frame_count().max(1)).speed(0.25).scope_text_style())
         })
         .inner
         .named(tr!("Current frame"))
@@ -2962,6 +2962,52 @@ mod tests {
         assert_eq!(parse_fps("12,5"), Some(12.5));
         assert_eq!(parse_fps("fps"), None);
         assert_eq!(parse_fps("NaN"), None);
+    }
+
+    /// The current frame reads in the accent colour and the large data face, as it always has:
+    /// the field draws with the header scope's text style, not a plain field's.
+    #[test]
+    fn the_current_frame_reads_in_the_accent_data_face() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<egui::epaint::TextShape>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.clone()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(
+            &ctx,
+            anicraft_engine::Session::new(anicraft_engine::doc::sample::demo()),
+            Some(std::path::PathBuf::from("unused.png")),
+        );
+        settle(&ctx, &mut app);
+        ctx.enable_accesskit();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 940.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.expect("the accessibility tree");
+        let ppp = ctx.pixels_per_point();
+        let field: Vec<Rect> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some("Current frame"))
+            .filter_map(|(_, n)| n.bounds())
+            .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32) / ppp, pos2(b.x1 as f32, b.y1 as f32) / ppp))
+            .collect();
+        assert_eq!(field.len(), 1, "one current-frame field");
+        let shown = (app.s.frame + 1).to_string();
+        let mut all = Vec::new();
+        out.shapes.iter().for_each(|c| texts(&c.shape, &mut all));
+        let near: Vec<String> = all.iter().filter(|t| field[0].intersects(t.visual_bounding_rect())).map(|t| t.galley.job.text.clone()).collect();
+        let inside: Vec<_> =
+            all.iter().filter(|t| field[0].expand(1.0).contains_rect(t.visual_bounding_rect()) && t.galley.job.text.trim() == shown).collect();
+        assert_eq!(inside.len(), 1, "the frame number is painted once inside its field: {near:?}");
+        let format = &inside[0].galley.job.sections[0].format;
+        let colour =
+            inside[0].override_text_color.unwrap_or(if format.color == Color32::PLACEHOLDER { inside[0].fallback_color } else { format.color });
+        assert_eq!(colour, T.accent_text, "the accent text colour");
+        assert_eq!(format.font_id, font(Type::DataLarge), "the large data face");
     }
 
     /// #344: a keyframe moves the way it does in Animate: click it, then drag it. The hand

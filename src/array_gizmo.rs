@@ -590,6 +590,8 @@ pub(crate) fn input(app: &mut App, ui: &mut Ui, canvas: Rect, to_screen: Option<
     let to_stage = to_screen.inverse()?;
     // egui hits rectangles; resolve the actual circles and segment at the original press.
     let response = ui.interact(canvas, Id::unique("array_stage_gizmo"), Sense::drag());
+    // The drag surface is a pointer target: name it, so assistive tech does not meet an unnamed, role-less node over the stage.
+    crate::a11y::surface(ui, &response, tr!("Array placement handles"));
     if response.drag_started_by(PointerButton::Primary)
         && let Some(press) = ui.input(|i| i.pointer.press_origin())
         && let Some(grip) = overlay.hit(press)

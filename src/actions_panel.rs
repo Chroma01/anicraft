@@ -621,16 +621,27 @@ fn instance_tab(app: &mut App, ui: &mut egui::Ui, e: &Element) {
     let unused: Vec<ButtonEvent> = ButtonEvent::ALL.into_iter().filter(|ev| !events.iter().any(|h| h.event == *ev)).collect();
     if !unused.is_empty() {
         ui.add_space(6.0);
-        ui.menu_button(tr!("Add event"), |ui| {
-            for ev in unused {
-                if ui.action(crate::i18n::t(ev.label())).on_hover_text(crate::i18n::t(ev.hint())).clicked() {
-                    // A new event starts with the action people want most: go on playing.
-                    let first = Action::Play { target: Target::this() };
-                    app.run("actions.set", json!({"element": e.id.0, "event": ev.key(), "actions": [first]}));
-                    ui.close();
+        use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
+        use craft::ui::menu::{Menu, MenuItem};
+
+        // A Craft menu from production's opener: the first event takes the focus when it opens, the arrows, Home
+        // and End rove it, Escape gives the focus back to Add event.
+        let add = ui.action(tr!("Add event"));
+        let menu = Menu::new(tr!("Add event")).id(egui::Id::unique(("anicraft.actions.add_event", e.id.0))).opened_by(&add, Trigger::Press);
+        let shown = crate::interface::menu_scope(ui, |ui| {
+            crate::interface::hang(menu, ui, &add).show(ui, |ui, _| {
+                for ev in &unused {
+                    let item = MenuItem::new(craft::keymap::mnemonic::literal(crate::i18n::t(ev.label()))).show(ui);
+                    item.response.on_hover_text(crate::i18n::t(ev.hint()));
+                    if item.ran {
+                        // A new event starts with the action people want most: go on playing.
+                        let first = Action::Play { target: Target::this() };
+                        app.run("actions.set", json!({"element": e.id.0, "event": ev.key(), "actions": [first]}));
+                    }
                 }
-            }
+            })
         });
+        crate::interface::hung(ui, &add, &shown.output.response);
     }
 }
 
@@ -789,14 +800,24 @@ fn edit_list(ui: &mut egui::Ui, scope: &str, list: &[Action], cx: &Choices<'_>) 
     }
     let mut added = None;
     ui.add_space(4.0);
-    ui.menu_button(tr!("Add action"), |ui| {
-        for (op, label) in KINDS {
-            if ui.action(crate::i18n::t(label)).clicked() {
-                added = Action::new(op);
-                ui.close();
-            }
-        }
-    });
+    {
+        use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
+        use craft::ui::menu::{Menu, MenuItem};
+
+        // One Add action per list (every event's, every frame script's): the menu's id is its list's.
+        let add = ui.action(tr!("Add action"));
+        let menu = Menu::new(tr!("Add action")).id(ui.scope_id().with(("anicraft.actions.add_action", scope))).opened_by(&add, Trigger::Press);
+        let shown = crate::interface::menu_scope(ui, |ui| {
+            crate::interface::hang(menu, ui, &add).show(ui, |ui, _| {
+                for (op, label) in KINDS {
+                    if MenuItem::new(craft::keymap::mnemonic::literal(crate::i18n::t(label))).show(ui).ran {
+                        added = Action::new(op);
+                    }
+                }
+            })
+        });
+        crate::interface::hung(ui, &add, &shown.output.response);
+    }
     if let Some(a) = added {
         v.push(a);
         return Some((v, false));

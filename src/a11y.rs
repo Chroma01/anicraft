@@ -668,11 +668,294 @@ mod tests {
         click_named(&tree, &mut app, &ctx, "Frame rate");
         let tree = key(&ctx, &mut app, Key::Tab, Modifiers::NONE).expect("picker");
         let (_, item) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).expect("focused item");
-        assert_eq!(item.role(), egui::accesskit::Role::MenuItem);
+        assert_eq!(item.role(), egui::accesskit::Role::MenuItemCheckBox);
+        assert_eq!(item.toggled(), Some(egui::accesskit::Toggled::False));
+        assert!(item.supports_action(egui::accesskit::Action::Click));
         key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
         assert_eq!(app.start.as_ref().expect("start screen").fps, crate::start::RATES[0]);
         assert!(!egui::Popup::is_any_open(&ctx));
         assert!(!app.playing);
+    }
+
+    /// Properties › Layer effects › Apply to (ADR 0141) through real clicks: one radio group,
+    /// This keyframe off on an empty frame, and a click on the Whole layer an empty frame shows
+    /// stores it as the scope, as production's egui radios did on every click (panels.rs).
+    #[test]
+    fn layer_effects_scope_radios_store_each_click_and_refuse_an_empty_frame() {
+        use crate::panels::EffectOf;
+        use egui::accesskit::Toggled;
+        use egui::{Event, Modifiers, PointerButton};
+        let radio = |t: &TreeUpdate, name: &str| {
+            t.nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == Role::RadioButton && n.label() == Some(name))
+                .unwrap_or_else(|| panic!("no radio named {name}"))
+                .clone()
+        };
+        // Clipped nodes can collapse to a point on the edge of the scroll view. They cannot receive the test click.
+        let visible = |b: &egui::accesskit::Rect| b.width() >= 8.0 && b.height() >= 8.0 && b.y1 <= 940.0 && b.x1 <= 1600.0;
+        let click = |t: &TreeUpdate, app: &mut App, ctx: &egui::Context, name: &str| {
+            let b = radio(t, name).bounds().expect("radio bounds");
+            assert!(visible(&b), "{name} is on screen with real bounds: {b:?}");
+            let pos = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            for pressed in [true, false] {
+                let mut i = input(1.0);
+                i.events.push(Event::PointerMoved(pos));
+                i.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                frame(ctx, app, i);
+            }
+            frame(ctx, app, input(1.0));
+            frame(ctx, app, input(1.0)).platform_output.accesskit_update.expect("a tree")
+        };
+        let settle = |app: &mut App, ctx: &egui::Context| {
+            frame(ctx, app, input(1.0));
+            frame(ctx, app, input(1.0)).platform_output.accesskit_update.expect("a tree")
+        };
+        // Float Properties so both options are visible without scrolling.
+        let (_, mut app, ctx) = tree(|a, _| {
+            a.effects_scope = EffectOf::Layer;
+            float_properties_tall(a);
+        });
+        let t = settle(&mut app, &ctx);
+        let layer = app.s.active_layer().cloned().expect("an active layer");
+        let keyed = app.s.frame;
+        assert!(layer.keyframe_at(keyed).is_some(), "the demo's playhead is on a keyframe of {}", layer.name);
+        let (whole, this_key) = (radio(&t, "Whole layer"), radio(&t, "This keyframe"));
+        assert_eq!((whole.toggled(), this_key.toggled(), this_key.is_disabled()), (Some(Toggled::True), Some(Toggled::False), false));
+        let b = (whole.bounds().expect("bounds"), this_key.bounds().expect("bounds"));
+        assert!(visible(&b.0) && visible(&b.1), "both radios on screen with real bounds: {b:?}");
+        assert!(b.0.x1 <= b.1.x0, "one row, Whole layer first: {b:?}");
+        assert!(((b.0.y0 + b.0.y1) - (b.1.y0 + b.1.y1)).abs() <= 2.0, "one row, the two on one line: {b:?}");
+        // A keyframe's scope, by a click.
+        let t = click(&t, &mut app, &ctx, "This keyframe");
+        assert_eq!(app.effects_scope, EffectOf::Frame);
+        assert_eq!((radio(&t, "Whole layer").toggled(), radio(&t, "This keyframe").toggled()), (Some(Toggled::False), Some(Toggled::True)));
+        // An empty frame shows Whole layer and refuses This keyframe, keeping the stored scope...
+        app.s.frame = layer.end_frame();
+        let t = settle(&mut app, &ctx);
+        assert!(app.s.active_layer().expect("layer").keyframe_at(app.s.frame).is_none());
+        assert_eq!((radio(&t, "Whole layer").toggled(), radio(&t, "This keyframe").is_disabled()), (Some(Toggled::True), true));
+        assert_eq!(app.effects_scope, EffectOf::Frame);
+        // ...and a click on the shown Whole layer stores it, so the keyframe shows it too.
+        click(&t, &mut app, &ctx, "Whole layer");
+        assert_eq!(app.effects_scope, EffectOf::Layer);
+        app.s.frame = keyed;
+        let t = settle(&mut app, &ctx);
+        assert_eq!((radio(&t, "Whole layer").toggled(), radio(&t, "This keyframe").toggled()), (Some(Toggled::True), Some(Toggled::False)));
+    }
+
+    /// The Apply to radios use the editor’s 8 pt spacing beside the label.
+    #[test]
+    fn the_layer_effects_scope_radios_stand_production_s_item_spacing_apart() {
+        use crate::panels::EffectOf;
+        let find = |t: &TreeUpdate, role: Role, text: &str| {
+            t.nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == role && (n.label() == Some(text) || (n.label().is_none() && n.value() == Some(text))))
+                .and_then(|n| n.bounds())
+                .unwrap_or_else(|| panic!("no {role:?} '{text}'"))
+        };
+        let real = |b: &egui::accesskit::Rect| b.width() >= 8.0 && b.height() >= 8.0 && b.y0 >= 0.0 && b.y1 <= 940.0 && b.x1 <= 1600.0;
+        let (_, mut app, ctx) = tree(|a, _| {
+            a.effects_scope = EffectOf::Layer;
+            float_properties_tall(a);
+        });
+        frame(&ctx, &mut app, input(1.0));
+        let t = frame(&ctx, &mut app, input(1.0)).platform_output.accesskit_update.expect("a tree");
+        let (label, whole, whole_text, this_key) = (
+            find(&t, Role::Label, "Apply to"),
+            find(&t, Role::RadioButton, "Whole layer"),
+            find(&t, Role::Label, "Whole layer"),
+            find(&t, Role::RadioButton, "This keyframe"),
+        );
+        assert!(
+            real(&label) && real(&whole) && real(&whole_text) && real(&this_key),
+            "the row is in view: {label:?} {whole:?} {whole_text:?} {this_key:?}"
+        );
+        assert!(((whole.y0 + whole.y1) - (this_key.y0 + this_key.y1)).abs() <= 2.0, "one line: {whole:?} {this_key:?}");
+        assert!(
+            whole.x0 > label.x1 && whole.y0 < label.y1 && whole.y1 > label.y0,
+            "beside the label in the wide float, as production's: label {label:?} whole {whole:?}"
+        );
+        let item = ctx.global_style().spacing.item_spacing.x as f64;
+        let gap = this_key.x0 - whole_text.x1;
+        assert!(
+            (gap - item).abs() <= 0.5,
+            "Whole layer's text ends the item spacing ({item}) before This keyframe: {gap:.1} ({whole_text:?} -> {this_key:?})"
+        );
+        assert!(
+            gap >= whole_text.x0 - whole.x1 - 0.5,
+            "the text is no nearer the next radio than its own: own {:.1} next {gap:.1}",
+            whole_text.x0 - whole.x1
+        );
+    }
+
+    /// Properties floating inside the editor, 360 x 900 at the top of this tests' 1600 x 940 window: the screenshot
+    /// scene `layereffects` (app.rs open_panel) does the same so the Layer effects section is in view.
+    fn float_properties_tall(a: &mut App) {
+        a.dock_view.inside = true;
+        a.dock.move_to(crate::dock::Panel::Properties, crate::dock::Target::Float(Some([900.0, 20.0])));
+        if let Some(f) = a.dock.floating.iter_mut().find(|f| f.tabs.contains(&crate::dock::Panel::Properties)) {
+            f.size = [360.0, 900.0];
+        }
+        a.dock_changed();
+    }
+
+    /// The default dock must fit the Apply to options without extending past its edge (ADR 0141).
+    #[test]
+    fn the_layer_effects_scope_row_in_a_narrow_dock_puts_its_label_above_one_line_of_radios() {
+        use crate::panels::EffectOf;
+        use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+        let find = |t: &TreeUpdate, role: Role, text: &str| {
+            t.nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == role && (n.label() == Some(text) || (n.label().is_none() && n.value() == Some(text))))
+                .and_then(|n| n.bounds())
+                .unwrap_or_else(|| panic!("no {role:?} '{text}'"))
+        };
+        let real = |b: &egui::accesskit::Rect| b.width() >= 8.0 && b.height() >= 8.0 && b.y0 >= 0.0 && b.y1 <= 940.0 && b.x1 <= 1600.0;
+        let (mut t, mut app, ctx) = tree(|a, _| a.effects_scope = EffectOf::Layer);
+        let start = find(&t, Role::Label, "Apply to");
+        // Over the row's column, inside the panel's view (a clipped label sits on the view's bottom edge).
+        let pos = egui::pos2((start.x0 + 20.0) as f32, (start.y0 - 60.0).max(120.0) as f32);
+        let mut rounds = 0;
+        while !(real(&find(&t, Role::RadioButton, "Whole layer"))
+            && real(&find(&t, Role::RadioButton, "This keyframe"))
+            && real(&find(&t, Role::Label, "Apply to")))
+        {
+            assert!(
+                rounds < 40,
+                "the Apply to row never came into view: label {:?} whole {:?} this {:?}",
+                find(&t, Role::Label, "Apply to"),
+                find(&t, Role::RadioButton, "Whole layer"),
+                find(&t, Role::RadioButton, "This keyframe")
+            );
+            rounds += 1;
+            let mut i = input(1.0);
+            i.events.push(Event::PointerMoved(pos));
+            i.events.push(Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -40.0),
+                modifiers: Modifiers::NONE,
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Wheel,
+            });
+            frame(&ctx, &mut app, i);
+            for _ in 0..2 {
+                frame(&ctx, &mut app, input(1.0));
+            }
+            t = frame(&ctx, &mut app, input(1.0)).platform_output.accesskit_update.expect("a tree");
+        }
+        // Let any smooth scroll finish, then judge the frame a user sees.
+        for _ in 0..20 {
+            frame(&ctx, &mut app, input(1.0));
+        }
+        let t = frame(&ctx, &mut app, input(1.0)).platform_output.accesskit_update.expect("a tree");
+        let (label, whole, this_key) =
+            (find(&t, Role::Label, "Apply to"), find(&t, Role::RadioButton, "Whole layer"), find(&t, Role::RadioButton, "This keyframe"));
+        assert!(real(&label) && real(&whole) && real(&this_key), "the row stays in view: label {label:?} whole {whole:?} this {this_key:?}");
+        assert!(
+            ((whole.y0 + whole.y1) - (this_key.y0 + this_key.y1)).abs() <= 2.0 && whole.x1 <= this_key.x0,
+            "the two radios on one line, Whole layer first: whole {whole:?} this {this_key:?}"
+        );
+        assert!(
+            whole.y0 >= label.y1 - 0.5 && (whole.x0 - label.x0).abs() <= 1.0,
+            "the radios under the label, at its x, as production's form row stacks them: label {label:?} whole {whole:?}"
+        );
+    }
+
+    /// Widen the dock one point at a time to exercise the transition between stacked and inline choices.
+    #[test]
+    fn widening_a_narrow_dock_keeps_the_stacked_scope_row_in_one_pass_per_frame() {
+        use crate::panels::EffectOf;
+        use egui::accesskit::{ActionData, ActionRequest, TreeId};
+        use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+        let find = |t: &TreeUpdate, role: Role, text: &str| {
+            t.nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == role && (n.label() == Some(text) || (n.label().is_none() && n.value() == Some(text))))
+                .and_then(|n| n.bounds())
+                .unwrap_or_else(|| panic!("no {role:?} '{text}'"))
+        };
+        let real = |b: &egui::accesskit::Rect| b.width() >= 8.0 && b.height() >= 8.0 && b.y0 >= 0.0 && b.y1 <= 940.0 && b.x1 <= 1600.0;
+        let splitter = |t: &TreeUpdate| {
+            t.nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Splitter && n.label() == Some("Resize the right-hand panels"))
+                .map(|(id, n)| (*id, n.numeric_value().expect("a splitter value"), n.bounds().expect("splitter bounds")))
+                .expect("the right-hand panels' splitter")
+        };
+        let (mut t, mut app, ctx) = tree(|a, _| a.effects_scope = EffectOf::Layer);
+        let start = find(&t, Role::Label, "Apply to");
+        let pos = egui::pos2((start.x0 + 20.0) as f32, (start.y0 - 60.0).max(120.0) as f32);
+        let mut rounds = 0;
+        while !(real(&find(&t, Role::RadioButton, "Whole layer"))
+            && real(&find(&t, Role::RadioButton, "This keyframe"))
+            && real(&find(&t, Role::Label, "Apply to")))
+        {
+            assert!(rounds < 40, "the Apply to row never came into view");
+            rounds += 1;
+            let mut i = input(1.0);
+            i.events.push(Event::PointerMoved(pos));
+            i.events.push(Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -40.0),
+                modifiers: Modifiers::NONE,
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Wheel,
+            });
+            frame(&ctx, &mut app, i);
+            for _ in 0..2 {
+                frame(&ctx, &mut app, input(1.0));
+            }
+            t = frame(&ctx, &mut app, input(1.0)).platform_output.accesskit_update.expect("a tree");
+        }
+        // Move the pointer off the dock and let the scroll settle, so only the widening changes the frames below.
+        let mut i = input(1.0);
+        i.events.push(Event::PointerGone);
+        frame(&ctx, &mut app, i);
+        for _ in 0..20 {
+            frame(&ctx, &mut app, input(1.0));
+        }
+        let mut t = frame(&ctx, &mut app, input(1.0)).platform_output.accesskit_update.expect("a tree");
+        let stacked = |t: &TreeUpdate| {
+            let (label, whole, this_key) =
+                (find(t, Role::Label, "Apply to"), find(t, Role::RadioButton, "Whole layer"), find(t, Role::RadioButton, "This keyframe"));
+            ((whole.y0 + whole.y1) - (this_key.y0 + this_key.y1)).abs() <= 2.0 && whole.y0 >= label.y1 - 0.5 && (whole.x0 - label.x0).abs() <= 1.0
+        };
+        assert!(stacked(&t), "the narrow dock starts with the label above one line of radios");
+        let (id, f0, s0) = splitter(&t);
+        // The splitter's value is the dock's width over the room it shares; one step widens the dock by about a point.
+        let mut passes = Vec::new();
+        for step in 1..=6 {
+            let f = f0 + f64::from(step) * 1.0 / 1600.0;
+            let mut i = input(1.0);
+            i.events.push(Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: Some(ActionData::NumericValue(f)),
+            }));
+            // Every pass of the step's three frames: 3 when none of them discarded a pass.
+            let mut n = frame(&ctx, &mut app, i).platform_output.num_completed_passes;
+            for _ in 0..2 {
+                n += frame(&ctx, &mut app, input(1.0)).platform_output.num_completed_passes;
+            }
+            t = frame(&ctx, &mut app, input(1.0)).platform_output.accesskit_update.expect("a tree");
+            let (_, f1, s1) = splitter(&t);
+            passes.push((step, n, f1, s1.x0, stacked(&t)));
+            if !stacked(&t) {
+                break; // past the band where the pair overflows beside the label: the test only judges inside it
+            }
+        }
+        assert!(passes.iter().any(|p| p.3 < s0.x0 - 0.5), "the splitter's SetValue widened the dock: {passes:?}");
+        let inside: Vec<_> = passes.iter().filter(|p| p.4).collect();
+        assert!(inside.len() >= 3, "at least three widening steps stay inside the stacking band: {passes:?}");
+        assert!(inside.iter().all(|p| p.1 == 3), "each frame inside the band lays out once (3 frames, 3 passes): {passes:?}");
     }
 
     #[test]
@@ -742,6 +1025,53 @@ mod tests {
         assert_eq!(app.s.doc.stage.fps, original, "Undo after Enter belongs to the document");
         key(&ctx, &mut app, Key::Y, Modifiers::COMMAND);
         assert_eq!(app.s.doc.stage.fps, 31.0);
+    }
+
+    /// The Scale fields are Craft number fields that write production's percentages (its
+    /// `percent` formatter): a whole value without ".0", any other to one decimal. A typed
+    /// negative value is a mirror (#116), one undoable edit, shown as the engine decomposes it.
+    #[test]
+    fn scale_fields_show_whole_percentages_and_take_a_typed_mirror() {
+        use egui::{Event, Key, Modifiers};
+        let (tree, mut app, ctx) = tree(|a, _| {
+            a.run("draw.rect", serde_json::json!({"x": 100, "y": 100, "w": 200, "h": 80, "fill": "#ad5867", "object": true}));
+        });
+        assert_eq!(app.s.selection.len(), 1, "the new rectangle is selected");
+        let value = |t: &TreeUpdate, label: &str| {
+            t.nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.label() == Some(label))
+                .and_then(|n| n.value().map(str::to_owned))
+                .unwrap_or_else(|| panic!("no value for {label}"))
+        };
+        for label in ["Scale width", "Scale height"] {
+            let shown = value(&tree, label);
+            assert!(shown.starts_with("100") && !shown.contains("100.0"), "{label}: a whole percentage without its decimal, got {shown:?}");
+        }
+        click_named(&tree, &mut app, &ctx, "Scale width");
+        let history = app.s.history_len();
+        let mut i = press(Key::A, Modifiers::COMMAND);
+        i.events.push(Event::Text("-50".into()));
+        frame(&ctx, &mut app, i);
+        let t = key(&ctx, &mut app, Key::Enter, Modifiers::NONE).expect("tree after Enter");
+        // The row shows the engine's decomposition (anicraft_geom Affine::decompose: sx = |first column| >= 0), as
+        // production's does: a mirrored width reads as 50 % wide, -100 % high, turned 180°. Tree w showed "50 %".
+        let width = value(&t, "Scale width");
+        assert!(width.starts_with("50") && !width.contains("50.0"), "the mirrored width's size, shown whole: {width:?}");
+        let height = value(&t, "Scale height");
+        assert!(height.starts_with("-100") && !height.contains("100.0"), "the mirror (the typed minus applied), shown whole: {height:?}");
+        let turn = value(&t, "Rotation");
+        assert!(turn.trim_start_matches('-').starts_with("180"), "a mirror decomposes with a half turn: {turn:?}");
+        assert_eq!(app.s.history_len(), history + 1, "one undoable edit");
+        let t = key(&ctx, &mut app, Key::Z, Modifiers::COMMAND).expect("tree after Undo");
+        assert!(value(&t, "Scale width").starts_with("100") && value(&t, "Scale height").starts_with("100"), "Undo restores the scale");
+        // A scale that is not whole keeps one decimal, as production writes it.
+        app.run("modify.transform", serde_json::json!({"a": 0.3333, "b": 0, "c": 0, "d": 1, "e": 0, "f": 0}));
+        frame(&ctx, &mut app, input(1.0));
+        let t = frame(&ctx, &mut app, input(1.0)).platform_output.accesskit_update.expect("tree");
+        let third = value(&t, "Scale width");
+        assert!(third.starts_with("33.3") && !third.starts_with("33.33"), "one decimal: {third:?}");
     }
 
     #[test]

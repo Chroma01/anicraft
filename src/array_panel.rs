@@ -2301,6 +2301,18 @@ mod tests {
     }
 
     #[test]
+    fn array_preview_exposes_no_unnamed_interactive_stage_node() {
+        let (mut app, ctx) = linear_app();
+        app.array_panel.select_mode(&mut app.s, Some(Mode::Linear));
+        assert!(app.s.array_preview_active());
+        let all = nodes(&ctx, &mut app);
+        let unnamed: Vec<_> =
+            all.iter().filter(|(_, n)| n.role() == Role::Unknown && (n.supports_action(Action::Click) || n.supports_action(Action::Focus))).collect();
+        assert!(unnamed.is_empty(), "interactive nodes without a role: {unnamed:?}");
+        assert!(all.iter().any(|(_, n)| n.role() == Role::Canvas && n.label() == Some("Array placement handles")));
+    }
+
+    #[test]
     fn circle_timeline_offers_native_motion_and_keeps_the_draft_on_cancel() {
         let (mut app, ctx) = linear_app();
         app.array_panel.select_mode(&mut app.s, Some(Mode::Radial));

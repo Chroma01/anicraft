@@ -10,6 +10,9 @@ use crate::app::App;
 use crate::theme::{FORM_LABEL_DIALOG, Type, form_row, text, with_type};
 use anicraft_engine::cmds_shape::{DEFAULT_STEPS, DEFAULT_STRENGTH, MAX_DISTANCE};
 use anicraft_engine::geom::outline::MAX_SOFTEN_STEPS;
+use craft::ui::choice::{Radio, RadioGroup};
+use craft::ui::contract::{Bind, Gap, Props as _, ShowContainer as _};
+use craft::ui::layout_components::Stack;
 use egui::Key;
 use serde_json::json;
 
@@ -254,14 +257,17 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 });
             }
             form_row(ui, FORM_LABEL_DIALOG, tr!("Direction"), |ui| {
-                ui.vertical(|ui| {
-                    let (out, inward) = match d.kind {
-                        Kind::Expand => (tr!("The fill grows by the distance; its corners round"), tr!("The fill shrinks by the distance; its corners stay sharp")),
-                        Kind::Soften => (tr!("The soft edge is added round the fill"), tr!("The soft edge is taken from the fill, which keeps its size")),
-                        Kind::Optimize | Kind::Smooth | Kind::Straighten => ("", ""),
-                    };
-                    ui.radio_value(&mut d.values.inset, false, tr!("Expand")).on_hover_text(out);
-                    ui.radio_value(&mut d.values.inset, true, tr!("Inset")).on_hover_text(inward);
+                let (out, inward) = match d.kind {
+                    Kind::Expand => (tr!("The fill grows by the distance; its corners round"), tr!("The fill shrinks by the distance; its corners stay sharp")),
+                    Kind::Soften => (tr!("The soft edge is added round the fill"), tr!("The soft edge is taken from the fill, which keeps its size")),
+                    Kind::Optimize | Kind::Smooth | Kind::Straighten => ("", ""),
+                };
+                RadioGroup::new(tr!("Direction"), Bind::bound(&mut d.values.inset)).show(ui, |ui, _| {
+                    // Production's radios one under another: a 28 pt row and the 6 pt item spacing (Craft's Stack gap).
+                    Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
+                        crate::interface::radio(ui, Radio::new(false).label(tr!("Expand"))).on_hover_text(out);
+                        crate::interface::radio(ui, Radio::new(true).label(tr!("Inset"))).on_hover_text(inward);
+                    });
                 });
             });
             if d.kind == Kind::Soften {

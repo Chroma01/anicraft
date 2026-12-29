@@ -25,6 +25,33 @@ pub struct Palette {
     pub selected: usize,
     /// What F1 opens the guide at: the chosen entry (ADR 0096), as of the last frame.
     pub help: Option<crate::context_help::Subject>,
+    /// The field has taken the keyboard once. Asking again every frame would pull Craft's focus off the
+    /// field's own edit and drop the typed text.
+    pub focused: bool,
+    /// This pass's raw input had a plain Return followed by text before its release
+    /// ([`return_carries_text`]), set by the app's raw input hook.
+    pub typed_return: bool,
+}
+
+/// Whether a plain Return press is followed by text before its release, another
+/// press, a clipboard event or an input method event. Craft's key batch gives such
+/// text to the press (ui-contract `runtime/keys/input.rs`, `LastPress`), so the
+/// focused field takes the Return as typing and no submit is left. Return types no
+/// text of its own (egui's `Event::Text` contract: Return sends only `Key::Enter`),
+/// so the text is the next typing and the Return is still a Return.
+pub fn return_carries_text(events: &[egui::Event]) -> bool {
+    let mut after_return = false;
+    for event in events {
+        match event {
+            egui::Event::Key { key, pressed, modifiers, .. } => {
+                after_return = *pressed && *key == Key::Enter && modifiers.is_none();
+            }
+            egui::Event::Text(_) if after_return => return true,
+            egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) | egui::Event::Ime(_) => after_return = false,
+            _ => {}
+        }
+    }
+    false
 }
 
 pub fn show_all(app: &mut App, ctx: &egui::Context) {
@@ -293,19 +320,6 @@ fn fuzzy(query: &str, text: &str) -> Option<i32> {
 fn palette(app: &mut App, ctx: &egui::Context) {
     let km = &app.keymap;
     let Some(p) = &mut app.palette else { return };
-    let mut all = entries();
-    all.extend(app.s.plugins.list().filter(|p| crate::plugins_ui::is_command(p)).map(|p| Entry::Plugin(p.id().to_string(), crate::plugins_ui::label(p))));
-    // Found by its name in the interface language or in English, whichever matches better.
-    let mut matches: Vec<(i32, Entry, String)> =
-        all.into_iter().filter_map(|e| {
-            let key = e.shortcut(km);
-            let local = fuzzy(&p.query, &format!("{} {key}", e.title(true)));
-            let english = if crate::i18n::code() == crate::i18n::ENGLISH { None } else { fuzzy(&p.query, &format!("{} {key}", e.title(false))) };
-            local.max(english).map(|s| (s, e, key))
-        }).collect();
-    matches.sort_by_key(|m| std::cmp::Reverse(m.0));
-    matches.truncate(14);
-    p.selected = p.selected.min(matches.len().saturating_sub(1));
     let (up, down, enter, esc) = ctx.input_mut(|i| {
         (
             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
@@ -314,23 +328,67 @@ fn palette(app: &mut App, ctx: &egui::Context) {
             i.consume_key(egui::Modifiers::NONE, Key::Escape),
         )
     });
-    if up {
-        p.selected = p.selected.saturating_sub(1);
-    }
-    if down && p.selected + 1 < matches.len() {
-        p.selected += 1;
-    }
     let mut run: Option<Entry> = None;
     let mut close = esc;
-    let selected = p.selected;
-    p.help = matches.get(selected).and_then(|(_, e, _)| e.help());
     egui::Area::new(egui::Id::unique("palette")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, [0.0, 70.0]).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).fill(T.panel_alt).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
             ui.set_width(560.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut p.query).hint_text(tr!("Type a command, tool or setting…")).desired_width(f32::INFINITY).font(egui::TextStyle::Heading)).named(tr!("Command palette"));
-            r.request_focus();
+            // Production's field, egui's single-line TextEdit in the Heading style, stands 2 pt taller than a control
+            // (30 at 1x in A's look); the commands below it start where production's do.
+            let height = ui.spacing().interact_size.y + 2.0;
+            let r = ui.add(
+                crate::interface::Input::new(&mut p.query)
+                    .hint_text(tr!("Type a command, tool or setting…"))
+                    .heading(height)
+                    .name(tr!("Command palette"))
+                    .focus_once(!p.focused),
+            );
+            p.focused |= crate::interface::holds_focus(&r);
+            // A paste and Return may arrive in the same pass. Choose from
+            // the edited query so Enter targets the visible row.
             if r.changed() {
                 p.selected = 0;
+            }
+            let mut all = entries();
+            all.extend(
+                app.s
+                    .plugins
+                    .list()
+                    .filter(|p| crate::plugins_ui::is_command(p))
+                    .map(|p| Entry::Plugin(p.id().to_string(), crate::plugins_ui::label(p))),
+            );
+            // Found by its name in the interface language or in English, whichever matches better.
+            let mut matches: Vec<(i32, Entry, String)> = all
+                .into_iter()
+                .filter_map(|e| {
+                    let key = e.shortcut(km);
+                    let local = fuzzy(&p.query, &format!("{} {key}", e.title(true)));
+                    let english =
+                        if crate::i18n::code() == crate::i18n::ENGLISH { None } else { fuzzy(&p.query, &format!("{} {key}", e.title(false))) };
+                    local.max(english).map(|s| (s, e, key))
+                })
+                .collect();
+            matches.sort_by_key(|m| std::cmp::Reverse(m.0));
+            matches.truncate(14);
+            p.selected = p.selected.min(matches.len().saturating_sub(1));
+            if up {
+                p.selected = p.selected.saturating_sub(1);
+            }
+            if down && p.selected + 1 < matches.len() {
+                p.selected += 1;
+            }
+            let selected = p.selected;
+            p.help = matches.get(selected).and_then(|(_, e, _)| e.help());
+            // A key press carrying text stays with the field. The palette is
+            // its default action: take the remaining submit after the edit.
+            let submitted = craft::ui::runtime::focus::is_focused(ctx, r.id)
+                && ctx.input(|input| !input.modifiers.any())
+                && craft::ui::runtime::keys::take_submit(ctx);
+            // A Return whose packet carries the next typing reached the field as
+            // typing, so neither egui nor the field's submit has it.
+            let typed_return = std::mem::take(&mut p.typed_return) && craft::ui::runtime::focus::is_focused(ctx, r.id);
+            if !esc && (enter || submitted || typed_return) {
+                run = matches.get(selected).map(|(_, e, _)| e.clone());
             }
             ui.add_space(6.0);
             if matches.is_empty() {
@@ -355,9 +413,6 @@ fn palette(app: &mut App, ctx: &egui::Context) {
             ui.caption(text(Type::Caption, tr!("Up/Down choose · Enter run · Esc close")));
         });
     });
-    if enter {
-        run = matches.get(selected).map(|(_, e, _)| e.clone());
-    }
     if run.is_some() {
         close = true;
     }
@@ -419,6 +474,8 @@ fn scale_draft_id() -> egui::Id {
 }
 
 fn preferences(app: &mut App, ctx: &egui::Context) {
+    use craft::ui::choice::{Radio, RadioGroup};
+    use craft::ui::contract::{Bind, Props as _};
     if !app.show_prefs {
         // Closed mid-drag: the release never came, so the next opening shows the real scale.
         ctx.data_mut(|d| d.remove::<f32>(scale_draft_id()));
@@ -498,49 +555,60 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
                                 }
                             };
                             let mut choice = was.clone();
-                            crate::theme::radio_value(ui, &mut choice, ThemeChoice::System, text(Type::Body, tr!("Follow system")));
-                            // What following would show now, and why (ADR 0064, ADR 0077).
-                            let look = app.system_look;
-                            let says = match (look.high_contrast, look.dark) {
-                                (Some(true), _) => tr!("Light or dark as your system's apps are, and high contrast while it asks for more contrast. It does now, so it is high contrast."),
-                                (_, Some(false)) => tr!("Light or dark as your system's apps are, and high contrast while it asks for more contrast. Your system is light now."),
-                                (_, Some(true)) => tr!("Light or dark as your system's apps are, and high contrast while it asks for more contrast. Your system is dark now."),
-                                (_, None) => tr!("Light or dark as your system's apps are, and high contrast while it asks for more contrast. This system doesn't say whether it is light, so it is dark."),
-                            };
-                            form_note(ui, toggle_indent, text(Type::Caption, says));
-                            ui.add_space(2.0);
-                            for (palette, name, tip) in crate::theme::Palette::ALL {
-                                crate::theme::radio_value(ui, &mut choice, ThemeChoice::BuiltIn(palette), text(Type::Body, crate::i18n::t(name)));
-                                form_note(ui, toggle_indent, text(Type::Caption, crate::i18n::t(tip)));
+                            crate::interface::radio_group(ui, RadioGroup::new(tr!("Theme"), Bind::bound(&mut choice)), |ui| {
+                                crate::theme::radio(ui, Radio::new(ThemeChoice::System).label(tr!("Follow system")));
+                                // What following would show now, and why (ADR 0064, ADR 0077).
+                                let look = app.system_look;
+                                let says = match (look.high_contrast, look.dark) {
+                                    (Some(true), _) => tr!("Light or dark as your system's apps are, and high contrast while it asks for more contrast. It does now, so it is high contrast."),
+                                    (_, Some(false)) => tr!("Light or dark as your system's apps are, and high contrast while it asks for more contrast. Your system is light now."),
+                                    (_, Some(true)) => tr!("Light or dark as your system's apps are, and high contrast while it asks for more contrast. Your system is dark now."),
+                                    (_, None) => tr!("Light or dark as your system's apps are, and high contrast while it asks for more contrast. This system doesn't say whether it is light, so it is dark."),
+                                };
+                                form_note(ui, toggle_indent, text(Type::Caption, says));
                                 ui.add_space(2.0);
-                            }
-                            // Yours, from the themes folder: the ones that pass their checks can
-                            // be chosen; a refused one says why, naming what is at fault.
-                            for entry in &app.themes.entries {
-                                let file = entry.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-                                match &entry.theme {
-                                    Ok(t) => {
-                                        crate::theme::radio_value(ui, &mut choice, ThemeChoice::Mine(entry.id.clone()), text(Type::Body, entry.name()));
-                                        let from = match &t.author {
-                                            Some(author) => tr!("Your theme, by {author}, from {file}.", author = author, file = file),
-                                            None => tr!("Your theme, from {file}.", file = file),
-                                        };
-                                        form_note(ui, toggle_indent, text(Type::Caption, from));
-                                        if let Some(first) = t.notes.first() {
-                                            let low = trn!("Low contrast in {n} place: {pair} is {ratio}:1.", "Low contrast in {n} places, such as {pair}, which is {ratio}:1.", t.notes.len(), pair = first.pair, ratio = format!("{:.1}", first.ratio));
-                                            form_note(ui, toggle_indent, text(Type::Caption, low));
+                                for (palette, name, tip) in crate::theme::Palette::ALL {
+                                    crate::theme::radio(ui, Radio::new(ThemeChoice::BuiltIn(palette)).label(crate::i18n::t(name)));
+                                    form_note(ui, toggle_indent, text(Type::Caption, crate::i18n::t(tip)));
+                                    ui.add_space(2.0);
+                                }
+                                // Yours, from the themes folder: the ones that pass their checks can
+                                // be chosen; a refused one says why, naming what is at fault.
+                                for entry in &app.themes.entries {
+                                    let file = entry.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                                    match &entry.theme {
+                                        Ok(t) => {
+                                            let member = crate::theme::radio(ui, Radio::new(ThemeChoice::Mine(entry.id.clone())).label(craft::keymap::mnemonic::literal(entry.name())));
+                                            // The radio owns the accessible name. Keep its
+                                            // caption readable as static text, like a form label.
+                                            use craft::ui::runtime::memory::sub;
+                                            let caption = sub(sub(member.id, "field"), "label");
+                                            ui.ctx().accesskit_node_builder(caption, |node| {
+                                                node.set_value(entry.name());
+                                                node.clear_label();
+                                            });
+                                            let from = match &t.author {
+                                                Some(author) => tr!("Your theme, by {author}, from {file}.", author = author, file = file),
+                                                None => tr!("Your theme, from {file}.", file = file),
+                                            };
+                                            form_note(ui, toggle_indent, text(Type::Caption, from));
+                                            if let Some(first) = t.notes.first() {
+                                                let low = trn!("Low contrast in {n} place: {pair} is {ratio}:1.", "Low contrast in {n} places, such as {pair}, which is {ratio}:1.", t.notes.len(), pair = first.pair, ratio = format!("{:.1}", first.ratio));
+                                                form_note(ui, toggle_indent, text(Type::Caption, low));
+                                            }
+                                        }
+                                        Err(why) => {
+                                            crate::theme::radio(ui, Radio::new(ThemeChoice::Mine(entry.id.clone()))
+                                                .label(craft::keymap::mnemonic::literal(entry.name()))
+                                                .enabled(false)
+                                                )
+                                                .set_name(&tr!("{name} (refused)", name = entry.name()));
+                                            form_note(ui, toggle_indent, text(Type::Caption, tr!("{file} is not used. {why}", file = file, why = why.message())).color(T.error));
                                         }
                                     }
-                                    Err(why) => {
-                                        ui.add_enabled_ui(false, |ui| {
-                                            let mut off = false;
-                                            crate::theme::radio_value(ui, &mut off, true, text(Type::Body, entry.name())).set_name(&tr!("{name} (refused)", name = entry.name()));
-                                        });
-                                        form_note(ui, toggle_indent, text(Type::Caption, tr!("{file} is not used. {why}", file = file, why = why.message())).color(T.error));
-                                    }
+                                    ui.add_space(2.0);
                                 }
-                                ui.add_space(2.0);
-                            }
+                            });
                             if app.themes.left_out > 0 {
                                 form_note(ui, toggle_indent, text(Type::Caption, trn!("{n} more theme file in the folder is not listed.", "{n} more theme files in the folder are not listed.", app.themes.left_out)));
                             }
@@ -630,23 +698,27 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
 
                 section(ui, "prefs_stage", Section::Rule, tr!("Stage"), None, |ui| {
                     form_row(ui, LW, tr!("Rendering"), |ui| {
-                        ui.vertical(|ui| {
-                            for (mode, name, tip) in RenderMode::ALL {
-                                crate::theme::radio_value(ui, &mut p.render_mode, mode, text(Type::Body, crate::i18n::t(name)));
-                                form_note(ui, toggle_indent, text(Type::Caption, crate::i18n::t(tip)));
-                                ui.add_space(2.0);
-                            }
+                        crate::interface::radio_group(ui, RadioGroup::new(tr!("Rendering"), Bind::bound(&mut p.render_mode)), |ui| {
+                            ui.vertical(|ui| {
+                                for (mode, name, tip) in RenderMode::ALL {
+                                    crate::theme::radio(ui, Radio::new(mode).label(crate::i18n::t(name)));
+                                    form_note(ui, toggle_indent, text(Type::Caption, crate::i18n::t(tip)));
+                                    ui.add_space(2.0);
+                                }
+                            });
                         });
                     });
                     if crate::gpu_stage::AVAILABLE {
                         ui.add_space(4.0);
                         form_row(ui, LW, tr!("Renderer"), |ui| {
-                            ui.vertical(|ui| {
-                                for (choice, name, tip) in StageRenderer::ALL {
-                                    crate::theme::radio_value(ui, &mut p.stage_renderer, choice, text(Type::Body, crate::i18n::t(name)));
-                                    form_note(ui, toggle_indent, text(Type::Caption, crate::i18n::t(tip)));
-                                    ui.add_space(2.0);
-                                }
+                            crate::interface::radio_group(ui, RadioGroup::new(tr!("Renderer"), Bind::bound(&mut p.stage_renderer)), |ui| {
+                                ui.vertical(|ui| {
+                                    for (choice, name, tip) in StageRenderer::ALL {
+                                        crate::theme::radio(ui, Radio::new(choice).label(crate::i18n::t(name)));
+                                        form_note(ui, toggle_indent, text(Type::Caption, crate::i18n::t(tip)));
+                                        ui.add_space(2.0);
+                                    }
+                                });
                             });
                         });
                         use crate::gpu_stage::State;
@@ -678,13 +750,15 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
                     if !backends.is_empty() {
                         ui.add_space(4.0);
                         form_row(ui, LW, tr!("Window graphics"), |ui| {
-                            ui.vertical(|ui| {
-                                for &choice in backends {
-                                    let (name, tip) = choice.describe();
-                                    crate::theme::radio_value(ui, &mut p.window_backend, choice, text(Type::Body, crate::i18n::t(name)));
-                                    form_note(ui, toggle_indent, text(Type::Caption, crate::i18n::t(tip)));
-                                    ui.add_space(2.0);
-                                }
+                            crate::interface::radio_group(ui, RadioGroup::new(tr!("Window graphics"), Bind::bound(&mut p.window_backend)), |ui| {
+                                ui.vertical(|ui| {
+                                    for &choice in backends {
+                                        let (name, tip) = choice.describe();
+                                        crate::theme::radio(ui, Radio::new(choice).label(crate::i18n::t(name)));
+                                        form_note(ui, toggle_indent, text(Type::Caption, crate::i18n::t(tip)));
+                                        ui.add_space(2.0);
+                                    }
+                                });
                             });
                         });
                         form_note(ui, LW, text(Type::Caption, tr!("A change takes effect the next time AniCraft starts. If a way doesn't work, AniCraft starts with the next one.")));

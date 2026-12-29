@@ -1219,7 +1219,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             for id in ["edit.undo", "edit.redo"] {
                 crate::menus::cmd_item(app, ui, id);
             }
-            ui.separator();
+            ui.rule();
             // Modify › Document Settings, as Animate's "Document..." here (#1023).
             crate::menus::cmd_item(app, ui, "doc.set_stage");
         } else {
@@ -1227,12 +1227,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 crate::menus::cmd_item(app, ui, id);
             }
             ui.rule();
-            ui.menu_button(tr!("Transform"), |ui| {
+            ui.submenu(tr!("Transform"), |ui| {
                 for id in ["modify.rotate_cw", "modify.rotate_ccw", "modify.flip_h", "modify.flip_v"] {
                     crate::menus::cmd_item(app, ui, id);
                 }
             });
-            ui.menu_button(tr!("Align"), |ui| {
+            ui.submenu(tr!("Align"), |ui| {
                 for id in ["align.left", "align.hcenter", "align.right", "align.top", "align.vcenter", "align.bottom", "align.distribute_h", "align.distribute_v", "align.space_h", "align.space_v", "align.match_width", "align.match_height", "align.match_size"] {
                     crate::menus::cmd_item(app, ui, id);
                 }
@@ -1242,12 +1242,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 crate::menus::cmd_item(app, ui, id);
             }
             // Modify › Combine Objects (ADR 0073), as in Animate's menu.
-            ui.menu_button(tr!("Combine Objects"), |ui| {
+            ui.submenu(tr!("Combine Objects"), |ui| {
                 for id in ["modify.union", "modify.intersect", "modify.punch", "modify.crop", "modify.create_object"] {
                     crate::menus::cmd_item(app, ui, id);
                 }
             });
-            ui.menu_button(tr!("Arrange"), |ui| {
+            ui.submenu(tr!("Arrange"), |ui| {
                 for id in ["arrange.bring_to_front", "arrange.send_to_back"] {
                     crate::menus::cmd_item(app, ui, id);
                 }
@@ -6635,6 +6635,110 @@ mod pointer_tests {
         frame(&mut app, vec![button(item, true)]);
         frame(&mut app, vec![button(item, false)]);
         assert!(app.doc_settings.is_some(), "choosing it opens the dialog");
+    }
+
+    /// The selection menu's submenu openers are Craft menu rows (role MenuItem, not egui buttons): resting the
+    /// pointer on Transform opens its rows, and choosing one runs the command.
+    #[test]
+    fn selection_menu_submenu_opener_is_a_menu_item_and_opens() {
+        let (mut app, ctx, at) = scene();
+        ctx.enable_accesskit();
+        let mut t = 1.0;
+        let mut frame = |app: &mut App, events: Vec<Event>| {
+            t += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 940.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let secondary = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        let find = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], name: &str| {
+            let item = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label().is_some_and(|l| l.starts_with(name)));
+            item.and_then(|(_, n)| n.bounds()).map(|b| pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5))
+        };
+        let p = at(200.0, 160.0);
+        frame(&mut app, vec![Event::PointerMoved(p)]);
+        frame(&mut app, vec![secondary(p, true)]);
+        frame(&mut app, vec![secondary(p, false)]);
+        let nodes = frame(&mut app, Vec::new());
+        let opener = find(&nodes, "Transform").expect("Transform is a menu row");
+        assert!(find(&nodes, "Flip Horizontal").is_none(), "the submenu is closed until the row is rested on");
+        frame(&mut app, vec![Event::PointerMoved(opener)]);
+        frame(&mut app, Vec::new());
+        let nodes = frame(&mut app, Vec::new());
+        let flip = find(&nodes, "Flip Horizontal").expect("resting on Transform opens its rows");
+        let before = app.s.history_len();
+        frame(&mut app, vec![Event::PointerMoved(flip)]);
+        frame(&mut app, vec![button(flip, true)]);
+        frame(&mut app, vec![button(flip, false)]);
+        assert!(app.s.history_len() > before, "Flip Horizontal ran");
+    }
+
+    /// Edit Multiple Frames opens Transform and Align through a shared submenu.
+    #[test]
+    fn edit_multiple_frames_menu_submenu_openers_are_menu_items_and_open() {
+        let (mut app, ctx, at) = scene();
+        ctx.enable_accesskit();
+        crate::onion::toggle_edit_multiple(&mut app);
+        crate::onion::select_all(&mut app);
+        assert!(!app.onion_ui.sel.is_empty() && app.s.selection.is_empty(), "the rectangle is selected across frames, not on the stage");
+        let mut t = 1.0;
+        let mut frame = |app: &mut App, events: Vec<Event>| {
+            t += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 940.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let secondary = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        let find = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], name: &str| {
+            let item = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label().is_some_and(|l| l.starts_with(name)));
+            item.and_then(|(_, n)| n.bounds()).map(|b| pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5))
+        };
+        type Nodes = Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>;
+        let open = |app: &mut App, frame: &mut dyn FnMut(&mut App, Vec<Event>) -> Nodes| {
+            let p = at(200.0, 160.0);
+            frame(app, vec![Event::PointerMoved(p)]);
+            frame(app, vec![secondary(p, true)]);
+            frame(app, vec![secondary(p, false)]);
+            frame(app, Vec::new())
+        };
+        // Align first: its rows open on a rest and nothing runs; Escape closes the menu without an edit.
+        let nodes = open(&mut app, &mut frame);
+        assert!(find(&nodes, "Cut").is_some(), "the Edit Multiple Frames menu is open");
+        let align = find(&nodes, "Align").expect("Align is a menu row");
+        assert!(find(&nodes, "Left").is_none() && find(&nodes, "Bottom").is_none(), "Align's rows are closed until it is rested on");
+        frame(&mut app, vec![Event::PointerMoved(align)]);
+        frame(&mut app, Vec::new());
+        let nodes = frame(&mut app, Vec::new());
+        assert!(find(&nodes, "Left").is_some() && find(&nodes, "Bottom").is_some(), "resting on Align opens its rows, Left to Bottom");
+        let steps = app.s.history_len();
+        frame(&mut app, vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        frame(&mut app, vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        frame(&mut app, Vec::new());
+        assert_eq!(app.s.history_len(), steps, "opening and leaving Align edits nothing");
+        // Transform: the submenu is closed until its row is rested on, then Flip Horizontal runs once.
+        let nodes = open(&mut app, &mut frame);
+        let opener = find(&nodes, "Transform").expect("Transform is a menu row");
+        assert!(find(&nodes, "Flip Horizontal").is_none(), "the submenu is closed until the row is rested on");
+        frame(&mut app, vec![Event::PointerMoved(opener)]);
+        frame(&mut app, Vec::new());
+        let nodes = frame(&mut app, Vec::new());
+        let flip = find(&nodes, "Flip Horizontal").expect("resting on Transform opens its rows");
+        frame(&mut app, vec![Event::PointerMoved(flip)]);
+        frame(&mut app, vec![button(flip, true)]);
+        frame(&mut app, vec![button(flip, false)]);
+        assert_eq!(app.s.history_len(), steps + 1, "Flip Horizontal ran once, one undo step");
     }
 
     /// #343 (P-017): the first click that takes one piece of raw artwork with others joined to it

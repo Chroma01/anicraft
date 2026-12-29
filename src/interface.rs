@@ -20,6 +20,15 @@ pub fn install(ctx: &Context) {
     }
 }
 
+/// Close editor menus immediately. On the pinned Craft version a fading
+/// menu can still run a queued accessibility action after Escape.
+pub fn menu_scope<R>(ui: &mut egui::Ui, show: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    // This layer is outside the opener's layout. The environment scope must
+    // not reserve an empty row below every filter or library entry.
+    let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+    craft::ui::runtime::env::with_env(&mut layer, |env| env.motion = Some(craft::behavior::MotionMode::Off), show)
+}
+
 fn environment() -> Id {
     Id::unique("anicraft_ui_environment")
 }
@@ -37,6 +46,34 @@ pub fn stage(ctx: &Context, id: Id) {
     craft::ui::runtime::focus::host_canvas(ctx, id, keys);
 }
 
+/// A painted drag target participates in egui focus, outside Craft's component
+/// key routing. Offer the same context action on its accessibility node and take
+/// only an exact context chord while the target has focus.
+pub fn context_requested(target: &egui::Response) -> bool {
+    use egui::{Event, Key, Modifiers, accesskit::Action};
+    if !target.enabled() || !target.interact_rect.is_positive() {
+        return false;
+    }
+    let ctx = &target.ctx;
+    ctx.accesskit_node_builder(target.id, |n| n.add_action(Action::ShowContextMenu));
+    let focused = target.has_focus();
+    ctx.input_mut(|input| {
+        let mut requested = false;
+        input.events.retain(|event| {
+            let matches = match event {
+                Event::AccessKitActionRequest(req) => req.target_node == target.id.accesskit_id() && req.action == Action::ShowContextMenu,
+                Event::Key { key, pressed: true, repeat: false, modifiers, .. } if focused => {
+                    (*key == Key::Menu && modifiers.matches_exact(Modifiers::NONE)) || (*key == Key::F10 && modifiers.matches_exact(Modifiers::SHIFT))
+                }
+                _ => false,
+            };
+            requested |= matches;
+            !matches
+        });
+        requested
+    })
+}
+
 /// The active palette can be a user file. Use its resolved colours in both modes
 /// so that a system appearance change cannot mix two palettes within one frame.
 pub fn palette(ctx: &Context, t: Tokens) {
@@ -47,61 +84,82 @@ pub fn palette(ctx: &Context, t: Tokens) {
     root.values.set(craft::ui::buttons::PushButtonLook::Filled);
     root.values.set(craft::ui::buttons::TextToggleLook::new(craft::ui::buttons::ActiveLook::Pressed).flat());
     root.values.set(craft::ui::choice::ChoiceLook::Well);
-    if let Some(mut theme) = craft::theme::builtins().iter().find(|theme| theme.id == ThemeId::suite_default()).cloned()
-        && let Ok(id) = ThemeId::parse("anicraft.interface")
-    {
-        let pins: Pins = [
-            (C::SurfaceBackground, t.field),
-            (C::SurfaceChrome, t.chrome),
-            (C::SurfacePanel, t.panel),
-            (C::SurfaceRaised, t.panel_alt),
-            (C::SurfaceSunken, t.header),
-            (C::SurfaceControl, t.header),
-            (C::TextNormal, t.text),
-            (C::TextMuted, t.text_dim),
-            (C::TextFaint, t.text_faint),
-            (C::TextDisabled, t.text_faint),
-            (C::TextOnSelected, t.text),
-            (C::LineBorder, t.border),
-            (C::LineDivider, t.border),
-            (C::LineFocus, t.accent),
-            (
-                C::LineControlEdge,
-                if t.control_outline {
-                    t.control_edge
-                } else if t.control_hairline {
-                    t.border
-                } else {
-                    egui::Color32::TRANSPARENT
-                },
-            ),
-            (C::AccentSolid, t.accent),
-            (C::AccentSoft, t.accent_dim),
-            (C::AccentBorder, t.accent),
-            (C::StateHover, t.hover),
-            (C::StatePressed, t.accent_dim),
-            (C::StateSelected, t.accent_dim),
-            (C::StateDisabledFill, t.panel),
-        ]
-        .into_iter()
-        .map(|(key, color)| (key, Rgba(color.to_srgba_unmultiplied())))
-        .collect();
-        theme
-            .shape
-            .get_or_insert(craft::theme::ShapeSeed { radius: None, radius_offset: None, button_radius: None, edge: None, knob: None, wells: None })
-            .button_radius = Some(t.rc());
-        theme.id = id;
-        theme.name = "AniCraft".into();
-        theme.pins = ModePins { dark: pins.clone(), light: pins };
+    // Production's egui menus light the row under the pointer with the hover fill and keep its ink; Craft's default
+    // command highlight is the accent, which lit the lead row of every restored Craft menu (C2, D3, H2 captures).
+    root.values.set(craft::ui::list::CommandHighlight::Hover);
+    // Production's value lists (Swap…, the zoom presets) light the current entry with the selection fill and draw no
+    // marks; Craft's default value menu draws a radio circle on every row (D3 captures).
+    root.values.set(craft::ui::menu::ValueMark::Fill);
+    if let Some(theme) = library_theme(t) {
         root = root.library_theme(Arc::new(theme));
     }
     ctx.data_mut(|d| d.insert_temp(environment(), root));
 }
 
+/// The suite theme with the palette's colours pinned in both modes.
+fn library_theme(t: Tokens) -> Option<craft::theme::ThemeDef> {
+    let mut theme = craft::theme::builtins().iter().find(|theme| theme.id == ThemeId::suite_default()).cloned()?;
+    let id = ThemeId::parse("anicraft.interface").ok()?;
+    let pins: Pins = [
+        (C::SurfaceBackground, t.field),
+        (C::SurfaceChrome, t.chrome),
+        (C::SurfacePanel, t.panel),
+        (C::SurfaceRaised, t.panel_alt),
+        (C::SurfaceSunken, t.header),
+        (C::SurfaceControl, t.header),
+        (C::TextNormal, t.text),
+        (C::TextMuted, t.text_dim),
+        (C::TextFaint, t.text_faint),
+        (C::TextDisabled, t.text_faint),
+        (C::TextOnSelected, t.text),
+        (C::LineBorder, t.border),
+        (C::LineDivider, t.border),
+        (C::LineFocus, t.accent),
+        (
+            C::LineControlEdge,
+            if t.control_outline {
+                t.control_edge
+            } else if t.control_hairline {
+                t.border
+            } else {
+                egui::Color32::TRANSPARENT
+            },
+        ),
+        (C::StatusBadFg, t.error),
+        (C::StatusBadBorder, t.error),
+        (C::StatusBadSolid, t.danger),
+        (C::StatusGoodFg, t.ok),
+        (C::StatusGoodBorder, t.ok),
+        (C::StatusGoodSolid, t.ok),
+        (C::AccentSolid, t.accent),
+        (C::AccentSoft, t.accent_dim),
+        (C::AccentBorder, t.accent),
+        (C::StateHover, t.hover),
+        (C::StatePressed, t.accent_dim),
+        (C::StateSelected, t.accent_dim),
+        // Selected text in a field, as the editor's egui fields draw it (theme::restyle):
+        // the theme file's "text on accent_dim" check then covers Craft fields too.
+        (C::StateTextSelection, t.accent_dim),
+        (C::StateTextSelectionInk, t.text),
+        (C::StateDisabledFill, t.panel),
+    ]
+    .into_iter()
+    .map(|(key, color)| (key, Rgba(color.to_srgba_unmultiplied())))
+    .collect();
+    theme
+        .shape
+        .get_or_insert(craft::theme::ShapeSeed { radius: None, radius_offset: None, button_radius: None, edge: None, knob: None, wells: None })
+        .button_radius = Some(t.rc());
+    theme.id = id;
+    theme.name = "AniCraft".into();
+    theme.pins = ModePins { dark: pins.clone(), light: pins };
+    Some(theme)
+}
+
 mod controls;
-pub use controls::{Action, EditorUi, Picker, caption};
+pub use controls::{Action, EditorUi, Picker, caption, hang, hung, radio, radio_group};
 mod fields;
-pub use fields::{Input, LIVE_EDITS, Number, edit_ended, entered, number_committed};
+pub use fields::{Input, LIVE_EDITS, Number, edit_ended, entered, escaped, number_committed};
 
 /// egui owns the focus order in its popups and modal layers. Record the traversal
 /// before Craft handles input, then apply it after its focus pass.
@@ -130,8 +188,17 @@ impl egui::plugin::Plugin for HostNavigation {
             };
             let tab = (*key == Key::Tab).then(|| event.clone());
             ctx.data_mut(|d| d.insert_temp(Id::unique("anicraft_navigation"), (direction, tab)));
-            *key != Key::Tab
+            // A picker arrow moves focus. It must not also step a number on the way out.
+            false
         });
+    }
+}
+
+/// A host widget immediately before a composite field in a popup. Record this
+/// only until the next pass, while this field holds keyboard focus.
+pub fn preceding_stop(field: &egui::Response, previous: &egui::Response) {
+    if craft::ui::runtime::focus::is_focused(&field.ctx, field.id) {
+        field.ctx.data_mut(|d| d.insert_temp(Id::unique("anicraft_preceding_stop"), (field.id, previous.id)));
     }
 }
 
@@ -147,12 +214,32 @@ impl egui::plugin::Plugin for EditorKeys {
         let ctx = ui.ctx();
         use craft::ui::runtime::keys::{Intent, with_window_intents};
         type Traversal = (egui::FocusDirection, Option<egui::Event>);
+        let preceding = ctx.data_mut(|d| {
+            let key = Id::unique("anicraft_preceding_stop");
+            let stop = d.get_temp::<(Id, Id)>(key);
+            d.remove::<(Id, Id)>(key);
+            stop
+        });
         if let Some((direction, tab)) = ctx.data_mut(|d| d.remove_temp::<Traversal>(Id::unique("anicraft_navigation"))) {
-            // Tool flyouts handle Tab by closing and traversing from the anchor.
-            if let Some(tab) = tab {
-                ctx.input_mut(|input| input.events.push(tab));
+            // Decide before egui walks the field and its editable part. A queued
+            // Previous would move back to the field again on key release.
+            if matches!(direction, egui::FocusDirection::Previous)
+                && let Some((field, previous)) = preceding
+                && craft::ui::runtime::focus::is_focused(ctx, field)
+            {
+                ctx.memory_mut(|m| m.request_focus(previous));
+            } else {
+                // Tool flyouts handle Tab by closing and traversing from the anchor.
+                if let Some(tab) = tab {
+                    ctx.input_mut(|input| input.events.push(tab));
+                }
+                ctx.memory_mut(|m| m.move_focus(direction));
             }
-            ctx.memory_mut(|m| m.move_focus(direction));
+        }
+        // A menu above the host owns the first Escape. Taking the window
+        // intent here would pass it through to the artwork behind the menu.
+        if craft::ui::runtime::overlay::top(ctx).is_some() {
+            return;
         }
         if with_window_intents(ctx, false, |queue| queue.take(Intent::Cancel)) || !craft::ui::runtime::keys::escape_places(ctx).is_empty() {
             ctx.input_mut(|input| {
@@ -170,8 +257,59 @@ impl egui::plugin::Plugin for EditorKeys {
     }
 }
 
+/// Whether Craft's focus is on the field: a form's one-shot `Input::focus_once` flag is spent only once it is.
+pub fn holds_focus(r: &egui::Response) -> bool {
+    craft::ui::runtime::focus::is_focused(&r.ctx, r.id)
+}
+
 /// Move both Craft and host focus when a form opens with a selected field.
 pub fn focus(r: &egui::Response) {
     use craft::ui::runtime::focus::{FocusTarget, request};
     request(&r.ctx, FocusTarget::Id(r.id));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft::theme::{Appearance, Contrast, Mode, Size, TextSize};
+
+    #[test]
+    fn a_picker_arrow_navigates_once_and_does_not_also_edit_the_current_field() {
+        use egui::plugin::Plugin;
+        use egui::{Event, FocusDirection, Key, Modifiers};
+
+        let ctx = Context::default();
+        let popup = Id::unique("test_number_picker");
+        ctx.data_mut(|d| d.insert_temp(Id::unique("anicraft_picker"), popup));
+        egui::Popup::open_id(&ctx, popup);
+        let press = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        for (key, direction) in [(Key::ArrowDown, FocusDirection::Down), (Key::ArrowUp, FocusDirection::Up)] {
+            let modified = press(key, Modifiers::SHIFT);
+            let mut input = egui::RawInput { events: vec![press(key, Modifiers::NONE), modified.clone()], ..Default::default() };
+            HostNavigation.input_hook(&ctx, &mut input);
+            assert_eq!(input.events, vec![modified]);
+            let nav = ctx.data_mut(|d| d.remove_temp::<(FocusDirection, Option<Event>)>(Id::unique("anicraft_navigation")));
+            assert_eq!(nav, Some((direction, None)));
+        }
+    }
+
+    /// Selected text in a Craft field is highlighted as the editor's egui fields highlight it
+    /// (theme::restyle: `text` on `accent_dim`), in every built-in palette, not in Craft's faded
+    /// accent, so the theme file's "text on accent_dim" contrast check covers both kinds of field.
+    #[test]
+    fn craft_fields_highlight_selected_text_in_the_editor_selection_colours() {
+        for (palette, _, _) in crate::theme::Palette::ALL {
+            let t = *palette.tokens();
+            let theme = library_theme(t).expect("the suite theme with the palette pinned");
+            let mode = if t.dark { Mode::Dark } else { Mode::Light };
+            let appearance =
+                Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::default(), reduced_motion: false };
+            let tokens = craft::theme::resolve(&theme, appearance, None).tokens;
+            assert_eq!(tokens.color(C::StatusBadBorder), Rgba(t.error.to_srgba_unmultiplied()), "{palette:?}: the invalid field");
+            assert_eq!(tokens.color(C::StatusBadSolid), Rgba(t.danger.to_srgba_unmultiplied()), "{palette:?}: the destructive fill");
+            assert_eq!(tokens.color(C::StatusGoodFg), Rgba(t.ok.to_srgba_unmultiplied()), "{palette:?}: the success message");
+            assert_eq!(tokens.color(C::StateTextSelection), Rgba(t.accent_dim.to_srgba_unmultiplied()), "{palette:?}: the selection fill");
+            assert_eq!(tokens.color(C::StateTextSelectionInk), Rgba(t.text.to_srgba_unmultiplied()), "{palette:?}: the selected text");
+        }
+    }
 }
