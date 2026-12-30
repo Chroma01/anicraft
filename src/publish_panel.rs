@@ -38,9 +38,10 @@ pub struct PublishState {
     job: Option<Job>,
     /// The last publish's report, while its window is open.
     pub report: Option<Report>,
-    /// The format last shown in Publish Settings, and whether an out-of-range frame or range
-    /// was already written during this showing (so Undo is not immediately re-clamped).
-    shown_format: Option<PublishFormat>,
+    /// `(active_tab_id, format, movie_frame_count)` last shown in Publish Settings, and whether an
+    /// out-of-range frame or range was already written for that showing (so Undo is not
+    /// immediately re-clamped, while shortening the movie again or switching documents clamps).
+    shown: Option<(u64, PublishFormat, u32)>,
     clamped_shown: bool,
 }
 
@@ -55,7 +56,7 @@ impl Default for PublishState {
             confirm_delete: false,
             job: None,
             report: None,
-            shown_format: None,
+            shown: None,
             clamped_shown: false,
         }
     }
@@ -64,6 +65,11 @@ impl Default for PublishState {
 impl PublishState {
     pub fn running(&self) -> bool {
         self.job.is_some()
+    }
+
+    pub(crate) fn forget_document(&mut self) {
+        self.shown = None;
+        self.clamped_shown = false;
     }
 }
 
@@ -313,8 +319,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
 fn settings_window(app: &mut App, ctx: &egui::Context) {
     if !app.publish.open {
-        app.publish.shown_format = None;
-        app.publish.clamped_shown = false;
+        app.publish.forget_document();
         return;
     }
     let mut open = true;
@@ -324,8 +329,7 @@ fn settings_window(app: &mut App, ctx: &egui::Context) {
     if !open {
         app.publish.open = false;
         app.publish.output_edit = None;
-        app.publish.shown_format = None;
-        app.publish.clamped_shown = false;
+        app.publish.forget_document();
     }
 }
 
@@ -617,21 +621,18 @@ fn range_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, r: FrameRange) 
         let next_to = r.to.map(|v| v.min(last));
         let to_end = next_to.unwrap_or(last);
         let next_from = r.from.map(|v| v.min(to_end));
-        let (from_stored, to_stored) = if (next_from != r.from || next_to != r.to) && !app.publish.clamped_shown {
+        if (next_from != r.from || next_to != r.to) && !app.publish.clamped_shown {
             app.publish.clamped_shown = true;
             app.run("publish.settings_set", json!({"format": f.key(), "from": next_from, "to": next_to}));
-            (next_from, next_to)
-        } else {
-            (r.from, r.to)
-        };
-        let mut to = to_stored.unwrap_or(last) + 1;
-        let mut from = from_stored.unwrap_or(0).min(to.saturating_sub(1)) + 1;
+        }
+        let mut to = next_to.unwrap_or(last).saturating_add(1);
+        let mut from = next_from.unwrap_or(0).min(to.saturating_sub(1)).saturating_add(1);
         if ui.add(crate::interface::Number::new(&mut from).range(1..=to.max(1)).speed(0.2).name(tr!("First frame"))).changed() {
-            set(app, f, "from", json!(from - 1), true);
+            set(app, f, "from", json!(from.saturating_sub(1)), true);
         }
         ui.caption(text(Type::Label, tr!("to")));
         if ui.add(crate::interface::Number::new(&mut to).range(from..=total.max(from)).speed(0.2).name(tr!("Last frame"))).changed() {
-            set(app, f, "to", json!(to - 1), true);
+            set(app, f, "to", json!(to.saturating_sub(1)), true);
         }
     });
 }
@@ -639,15 +640,14 @@ fn range_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, r: FrameRange) 
 fn frame_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, frame: u32) {
     let total = app.s.doc.frame_count();
     let clamped = frame.min(total.saturating_sub(1));
-    let mut shown = frame + 1;
     if clamped != frame && !app.publish.clamped_shown {
         app.publish.clamped_shown = true;
         set(app, f, "frame", json!(clamped), false);
-        shown = clamped + 1;
     }
+    let mut shown = clamped.saturating_add(1);
     form_row(ui, FORM_LABEL_DIALOG, tr!("Frame"), |ui| {
         if ui.add(crate::interface::Number::new(&mut shown).range(1..=total.max(1)).speed(0.2).name(tr!("Frame to publish"))).changed() {
-            set(app, f, "frame", json!(shown - 1), true);
+            set(app, f, "frame", json!(shown.saturating_sub(1)), true);
         }
         if ui.action(tr!("Playhead")).on_hover_text(tr!("The frame the playhead is on")).clicked() {
             let movie = app.s.doc.scene_start(app.s.scene).saturating_add(app.s.frame);
@@ -657,8 +657,9 @@ fn frame_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, frame: u32) {
 }
 
 fn options(app: &mut App, ui: &mut egui::Ui, f: PublishFormat) {
-    if app.publish.shown_format != Some(f) {
-        app.publish.shown_format = Some(f);
+    let showing = (app.tabs.active_id(), f, app.s.doc.frame_count());
+    if app.publish.shown != Some(showing) {
+        app.publish.shown = Some(showing);
         app.publish.clamped_shown = false;
     }
     ui.caption(text(Type::Heading, label(f)));
@@ -1451,5 +1452,154 @@ mod tests {
             draw(&mut app);
             assert_eq!(app.s.doc.frame_count(), 100, "{format:?}: second Undo restored the movie's old length");
         }
+    }
+
+    /// Shortening a movie a second time while Publish Settings stays open immediately updates the
+    /// displayed and stored frames; switching documents while Publish Settings stays open clamps
+    /// per document; and Undo restores the old setting without showing out-of-range frames.
+    #[test]
+    fn publish_settings_clamps_on_second_shorten_and_across_documents_while_preserving_undo() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let mut app = App::with_context(&ctx, Session::new(sample::demo()), Some(std::path::PathBuf::from("unused.png")));
+        app.run("timeline.goto", json!({"frame": 99}));
+        app.run("timeline.insert_keyframe", json!({}));
+        assert_eq!(app.s.doc.frame_count(), 100);
+        app.run("publish.settings_set", json!({"format": "png", "enabled": true, "frame": 99}));
+        app.run("publish.settings_set", json!({"format": "gif", "enabled": true, "from": 0, "to": 99}));
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0));
+        let draw = |app: &mut App| {
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                crate::interface::before_input(&ctx, 1.0);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    show(app, &ui.ctx().clone());
+                });
+                out.textures_delta.clear();
+                nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            }
+            nodes
+        };
+        let numeric = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str| {
+            nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label) && n.numeric_value().is_some())
+                .and_then(|(_, n)| n.numeric_value())
+                .unwrap_or_else(|| panic!("missing numeric {label:?}"))
+        };
+
+        // 1. Shorten 100 -> 60 and open Publish Settings on PNG.
+        app.run("timeline.remove_frame", json!({"frame": 60, "count": 40}));
+        assert_eq!(app.s.doc.frame_count(), 60);
+        app.publish.open = true;
+        app.publish.selected = PublishFormat::Png;
+        let nodes = draw(&mut app);
+        assert_eq!(numeric(&nodes, "Frame to publish"), 60.0);
+        assert_eq!(app.s.doc.publish.png.frame, 59);
+
+        // 2. Shorten a second time (60 -> 40) while Publish Settings stays open on PNG:
+        // displayed and stored frame both update immediately to 40 (0-based 39).
+        app.run("timeline.remove_frame", json!({"frame": 40, "count": 20, "all_layers": true}));
+        assert_eq!(app.s.doc.frame_count(), 40);
+        let undo_before_second_clamp = app.s.history().undo_len();
+        let nodes = draw(&mut app);
+        assert_eq!(numeric(&nodes, "Frame to publish"), 40.0, "second shorten updated displayed PNG frame to 40");
+        assert_eq!(app.s.doc.publish.png.frame, 39, "second shorten clamped stored PNG frame to 39");
+        assert_eq!(app.s.history().undo_len(), undo_before_second_clamp + 1);
+
+        // 3. First Undo restores stored frame 59 without re-clamping, while the displayed value
+        // stays limited to the 40-frame movie; second Undo restores the 60-frame movie length.
+        app.run("edit.undo", json!({}));
+        let nodes = draw(&mut app);
+        assert_eq!(app.s.doc.publish.png.frame, 59, "Undo restored stored frame 59");
+        assert!(app.s.can_redo(), "redraw after Undo preserved redo");
+        assert_eq!(numeric(&nodes, "Frame to publish"), 40.0, "displayed value stays limited to current 40-frame movie");
+        app.run("edit.undo", json!({}));
+        let _ = draw(&mut app);
+        assert_eq!(app.s.doc.frame_count(), 60, "second Undo reached the movie edit");
+
+        // 4. Same second-shorten check for range rows (GIF: 60 -> 40 while open).
+        app.publish.selected = PublishFormat::Gif;
+        let nodes = draw(&mut app);
+        assert_eq!(numeric(&nodes, "Last frame"), 60.0);
+        assert_eq!(app.s.doc.publish.gif.range, FrameRange { from: Some(0), to: Some(59) });
+        app.run("timeline.remove_frame", json!({"frame": 40, "count": 20, "all_layers": true}));
+        assert_eq!(app.s.doc.frame_count(), 40);
+        let nodes = draw(&mut app);
+        assert_eq!(numeric(&nodes, "Last frame"), 40.0, "second shorten updated displayed GIF last frame to 40");
+        assert_eq!(app.s.doc.publish.gif.range, FrameRange { from: Some(0), to: Some(39) });
+
+        // 5. Switch to a second document tab with the same 40-frame length while Publish Settings
+        // stays open on PNG: the second document clamps independently.
+        app.publish.selected = PublishFormat::Png;
+        let _ = draw(&mut app);
+        let first_tab = app.tabs.active_id();
+        assert!(crate::tabs::open(&mut app, "file.new", json!({})).is_some());
+        assert_ne!(app.tabs.active_id(), first_tab);
+        app.run("timeline.goto", json!({"frame": 39}));
+        app.run("timeline.insert_keyframe", json!({}));
+        assert_eq!(app.s.doc.frame_count(), 40);
+        app.run("publish.settings_set", json!({"format": "png", "enabled": true, "frame": 99}));
+        // Stay on tab 1 first so `shown` records (tab 1, Png, 40) with clamped_shown = true, then
+        // switch back to tab 2 (also 40 frames, Png) with Publish Settings open the entire time.
+        let second_tab = app.tabs.active_id();
+        assert!(crate::tabs::activate_id(&mut app, first_tab));
+        let _ = draw(&mut app);
+        assert!(crate::tabs::activate_id(&mut app, second_tab));
+        let nodes = draw(&mut app);
+        assert_eq!(numeric(&nodes, "Frame to publish"), 40.0, "second document displayed frame is clamped to 40");
+        assert_eq!(app.s.doc.publish.png.frame, 39, "second document stored frame is clamped to 39");
+    }
+
+    /// Even if an unsanitized document carries `u32::MAX` in its stored publish frame or range,
+    /// showing Publish Settings clamps before adding 1 and never overflows.
+    #[test]
+    fn publish_settings_handles_u32_max_stored_frames_without_overflow() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let mut app = App::with_context(&ctx, Session::new(sample::demo()), Some(std::path::PathBuf::from("unused.png")));
+        let total = app.s.doc.frame_count();
+        let mut prof = (*app.s.doc.publish).clone();
+        prof.png.frame = u32::MAX;
+        prof.svg.frame = u32::MAX;
+        prof.gif.range = FrameRange { from: Some(u32::MAX), to: Some(u32::MAX) };
+        app.s.doc.publish = Arc::new(prof);
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0));
+        let draw_fmt = |app: &mut App, fmt: PublishFormat| {
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                crate::interface::before_input(&ctx, 1.0);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| options(app, ui, fmt));
+                out.textures_delta.clear();
+                nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            }
+            nodes
+        };
+        let numeric = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str| {
+            nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label) && n.numeric_value().is_some())
+                .and_then(|(_, n)| n.numeric_value())
+                .unwrap_or_else(|| panic!("missing numeric {label:?}"))
+        };
+
+        let png = draw_fmt(&mut app, PublishFormat::Png);
+        assert_eq!(numeric(&png, "Frame to publish"), f64::from(total));
+        assert_eq!(app.s.doc.publish.png.frame, total - 1);
+
+        let svg = draw_fmt(&mut app, PublishFormat::Svg);
+        assert_eq!(numeric(&svg, "Frame to publish"), f64::from(total));
+        assert_eq!(app.s.doc.publish.svg.frame, total - 1);
+
+        let gif = draw_fmt(&mut app, PublishFormat::Gif);
+        assert_eq!(numeric(&gif, "First frame"), f64::from(total));
+        assert_eq!(numeric(&gif, "Last frame"), f64::from(total));
+        assert_eq!(app.s.doc.publish.gif.range, FrameRange { from: Some(total - 1), to: Some(total - 1) });
     }
 }
