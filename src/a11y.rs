@@ -668,8 +668,9 @@ mod tests {
         click_named(&tree, &mut app, &ctx, "Frame rate");
         let tree = key(&ctx, &mut app, Key::Tab, Modifiers::NONE).expect("picker");
         let (_, item) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).expect("focused item");
-        assert_eq!(item.role(), egui::accesskit::Role::MenuItemCheckBox);
-        assert_eq!(item.toggled(), Some(egui::accesskit::Toggled::False));
+        assert_eq!(item.role(), egui::accesskit::Role::ListBoxOption);
+        assert_eq!(item.is_selected(), Some(false));
+        assert_eq!(item.toggled(), None);
         assert!(item.supports_action(egui::accesskit::Action::Click));
         key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
         assert_eq!(app.start.as_ref().expect("start screen").fps, crate::start::RATES[0]);

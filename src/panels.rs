@@ -818,17 +818,33 @@ pub(crate) fn history(app: &mut App, ui: &mut egui::Ui) {
         .max_height((ui.available_height() - footer).max(crate::theme::TARGET))
         .auto_shrink([false, false])
         .stick_to_bottom(true)
+        .animated(false)
         .show_rows(ui, crate::theme::TARGET, total_rows, |ui, range| {
+            let (first_drawn, last_drawn) = (range.start, range.end);
+            let row_step = crate::theme::TARGET + ui.spacing().item_spacing.y;
+            let reveal_on_focus = |ui: &mut egui::Ui, row: usize, r: &egui::Response| {
+                if !r.gained_focus() {
+                    return;
+                }
+                if row == first_drawn && first_drawn > 0 {
+                    ui.scroll_to_rect(r.rect.translate(egui::vec2(0.0, -row_step)), None);
+                } else if row + 1 == last_drawn && last_drawn < total_rows {
+                    ui.scroll_to_rect(r.rect.translate(egui::vec2(0.0, row_step)), None);
+                } else {
+                    r.scroll_to_me(None);
+                }
+            };
             for row in range {
                 if row == 0 {
                     let base = if evicted > 0 { tr!("… older steps freed (memory budget)") } else { tr!("Opened document") };
                     let clicked = ui
                         .push_id("history_base", |ui| {
-                            ui.choice(
+                            let r = ui.choice(
                                 past.is_empty() && picked.is_empty(),
                                 text(Type::Body, base).color(if evicted > 0 { T.text_faint } else { T.text_dim }),
-                            )
-                            .clicked()
+                            );
+                            reveal_on_focus(ui, row, &r);
+                            r.clicked()
                         })
                         .inner;
                     if clicked {
@@ -852,6 +868,7 @@ pub(crate) fn history(app: &mut App, ui: &mut egui::Ui) {
                 let t = if undone { text(Type::Body, shown).color(T.text_faint).italics() } else { text(Type::Body, shown) };
                 ui.push_id(row, |ui| {
                     let r = ui.choice(if picked.is_empty() { current } else { on }, t).on_hover_text(tip);
+                    reveal_on_focus(ui, row, &r);
                     if r.clicked() {
                         let m = ui.input(|i| i.modifiers);
                         if m.command || m.shift {
@@ -2520,17 +2537,54 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
                 }
                 // The horizontal layout only senses hover, so its response never sees a secondary
                 // click. Anchor the menu on the grip (keyboard and accessibility requests) with the
-                // header's visible bounds, so a right-click anywhere on the header opens it.
-                use craft::ui::contract::overlay::Opener;
+                // header's visible bounds, and open on a genuine right-click that began and ended
+                // inside that visible header.
                 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
                 use craft::ui::menu::{Menu, MenuItem};
+                let grip_secondary = grip.secondary_clicked();
                 let mut opener = grip;
                 let visible = header.response.rect.intersect(ui.clip_rect());
                 opener.rect = visible;
                 opener.interact_rect = visible;
                 let menu_id = opener.id.with("filter_card_menu");
-                let requested = crate::interface::context_requested(&opener) || Opener::context_release_at(&opener).is_some();
-                let mut menu_open = requested || ui.data(|d| d.get_temp::<bool>(menu_id).unwrap_or(false));
+                let press_key = menu_id.with("sec_press");
+                let in_visible = |p: egui::Pos2| {
+                    let local = ui.ctx().layer_transform_from_global(opener.layer_id).map_or(p, |t| t * p);
+                    visible.contains(local) && ui.ctx().layer_id_at(p) == Some(opener.layer_id)
+                };
+                let (sec_press, sec_released, sec_clicked, interact_pos) = ui.input(|i| {
+                    let press = i.events.iter().find_map(|e| match e {
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. } => Some(*pos),
+                        _ => None,
+                    });
+                    (
+                        press,
+                        i.pointer.button_released(egui::PointerButton::Secondary),
+                        i.pointer.button_clicked(egui::PointerButton::Secondary),
+                        i.pointer.interact_pos(),
+                    )
+                });
+                if ui.is_enabled()
+                    && visible.is_positive()
+                    && let Some(p) = sec_press
+                {
+                    let hit = in_visible(p);
+                    ui.data_mut(|d| {
+                        if hit {
+                            d.insert_temp(press_key, true);
+                        } else {
+                            d.remove_temp::<bool>(press_key);
+                        }
+                    });
+                }
+                let header_secondary = if sec_released {
+                    let pressed_here = ui.data_mut(|d| d.remove_temp::<bool>(press_key)).unwrap_or(false);
+                    ui.is_enabled() && visible.is_positive() && pressed_here && sec_clicked && interact_pos.is_some_and(in_visible)
+                } else {
+                    false
+                };
+                let requested = crate::interface::context_requested(&opener) || grip_secondary || header_secondary;
+                let mut menu_open = requested || crate::interface::context_menu_was_open(ui, menu_id);
                 if menu_open {
                     crate::interface::menu_scope(ui, |ui| {
                         Menu::context(craft::keymap::mnemonic::literal(fname), &opener).id(menu_id).open(Bind::bound(&mut menu_open)).show(ui, |ui, _| {
@@ -2552,7 +2606,7 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
                             }
                         })
                     });
-                    ui.data_mut(|d| d.insert_temp(menu_id, menu_open));
+                    crate::interface::set_context_menu_open(ui, menu_id, menu_open);
                 }
                 if !open {
                     return;
@@ -3139,7 +3193,17 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
             let a = ui.add(crate::interface::Number::new(&mut min).prefix("min ").suffix("°").speed(0.5).range(-360.0..=max).max_decimals(0).name(tr!("Joint minimum angle")));
             let b = ui.add(crate::interface::Number::new(&mut max).prefix("max ").suffix("°").speed(0.5).range(min..=360.0).max_decimals(0).name(tr!("Joint maximum angle")));
             if a.changed() || b.changed() {
-                live(app, tr_noop!("Joint Limits"), "bone.set_limits", json!({"bone": id.0, "min": min, "max": max}));
+                app.s.begin_gesture(tr_noop!("Joint Limits"));
+                app.s.revert_gesture();
+                let start = app
+                    .s
+                    .timeline()
+                    .layers
+                    .iter()
+                    .find_map(|l| l.armature.as_ref().and_then(|a| a.bone(id)).and_then(|b| b.limits));
+                if start.is_none_or(|s| (s.min.to_degrees() - min).abs() > 1e-4 || (s.max.to_degrees() - max).abs() > 1e-4) {
+                    app.run("bone.set_limits", json!({"bone": id.0, "min": min, "max": max}));
+                }
             }
         });
     }
@@ -3176,7 +3240,17 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
                     let a = ui.add(crate::interface::Number::new(&mut min).prefix("min ").suffix(" px").speed(0.5).range(-anicraft_engine::doc::armature::MAX_SLIDE..=max).max_decimals(0).name(if axis == "x" { tr!("Joint X translation minimum") } else { tr!("Joint Y translation minimum") }));
                     let b = ui.add(crate::interface::Number::new(&mut max).prefix("max ").suffix(" px").speed(0.5).range(min..=anicraft_engine::doc::armature::MAX_SLIDE).max_decimals(0).name(if axis == "x" { tr!("Joint X translation maximum") } else { tr!("Joint Y translation maximum") }));
                     if a.changed() || b.changed() {
-                        live(app, tr_noop!("Joint Translation"), "bone.set_translation", json!({"bone": id.0, "axis": axis, "min": min, "max": max}));
+                        app.s.begin_gesture(tr_noop!("Joint Translation"));
+                        app.s.revert_gesture();
+                        let start = app
+                            .s
+                            .timeline()
+                            .layers
+                            .iter()
+                            .find_map(|l| l.armature.as_ref().and_then(|a| a.bone(id)).and_then(|b| if axis == "x" { b.slide_x } else { b.slide_y }));
+                        if start.is_none_or(|s| s.min != min || s.max != max) {
+                            app.run("bone.set_translation", json!({"bone": id.0, "axis": axis, "min": min, "max": max}));
+                        }
                     }
                 });
             }
@@ -5452,5 +5526,158 @@ mod tests {
         pass(vec![press(false)]);
         pass(vec![]);
         assert!(calls.get() > 0, "opening Swap menu evaluates its paths closure");
+    }
+
+    /// Dragging a joint rotation or translation limit inward clamps poses live; pressing Escape
+    /// (or dragging back to the starting limit) reverts the gesture so the original pose is
+    /// restored and no undo step is left behind.
+    #[test]
+    fn joint_limit_drag_cancel_and_return_restore_pose_without_undo_step() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let session = anicraft_engine::Session::new(anicraft_engine::doc::Document::default());
+        let mut app = App::with_context(&ctx, session, Some(std::path::PathBuf::from("unused.png")));
+        let _ = app.s.execute("draw.rect", &json!({"x": 40, "y": 100, "w": 80, "h": 20, "object": true})).unwrap();
+        let inst_a = app.s.execute("modify.convert_to_symbol", &json!({"name": "SegA"})).unwrap()["instance"].as_u64().unwrap();
+        let _ = app.s.execute("draw.rect", &json!({"x": 120, "y": 100, "w": 80, "h": 20, "object": true})).unwrap();
+        let inst_b = app.s.execute("modify.convert_to_symbol", &json!({"name": "SegB"})).unwrap()["instance"].as_u64().unwrap();
+        let _ = app.s.execute("draw.rect", &json!({"x": 200, "y": 100, "w": 80, "h": 20, "object": true})).unwrap();
+        let inst_c = app.s.execute("modify.convert_to_symbol", &json!({"name": "SegC"})).unwrap()["instance"].as_u64().unwrap();
+        let _b1 = app.s.execute("bone.add", &json!({"from": inst_a, "to": inst_b, "head": [120, 110], "tail": [200, 110]})).unwrap()["bone"].as_u64().unwrap();
+        let b2 = app.s.execute("bone.add", &json!({"from": inst_b, "to": inst_c, "tail": [280, 110]})).unwrap()["bone"].as_u64().unwrap();
+        let bone_id = anicraft_engine::doc::BoneId(b2);
+        app.run("bone.set_limits", json!({"bone": b2, "min": -90.0, "max": 90.0}));
+        app.run("bone.set_translation", json!({"bone": b2, "axis": "x", "enabled": true, "min": -90.0, "max": 90.0}));
+        app.run("bone.pose", json!({"bone": b2, "angle": 80.0, "slide_x": 75.0}));
+        let read_pose = |app: &App| {
+            let tl = app.s.timeline();
+            let layer = tl.layers.iter().find(|l| l.armature.as_ref().and_then(|a| a.bone(bone_id)).is_some()).unwrap();
+            let bone = layer.armature.as_ref().unwrap().bone(bone_id).unwrap();
+            let pose = anicraft_engine::doc::armature::pose_at(layer, app.s.frame).unwrap_or_default();
+            (bone.limits.unwrap().max.to_degrees(), pose.angle(bone_id).to_degrees(), bone.slide_x.unwrap().max, pose.slide(bone_id).x)
+        };
+        let (_, ang0, _, slide0) = read_pose(&app);
+        assert!((ang0 - 80.0).abs() < 0.1 && (slide0 - 75.0).abs() < 0.1);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 900.0));
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                bone_props(app, ui, bone_id);
+            });
+            out.textures_delta.clear();
+            if app.s.in_gesture() && !ctx.egui_is_using_pointer() && (ctx.memory(|m| m.focused().is_none()) || crate::interface::number_committed(&ctx)) {
+                app.s.end_gesture();
+            }
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = draw(&mut app, vec![]);
+        }
+        let field_prefix = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], name: &str| {
+            let b = nodes.iter().find(|(_, n)| n.label() == Some(name)).and_then(|(_, n)| n.bounds()).unwrap_or_else(|| panic!("missing {name}"));
+            // Prefix sits immediately to the left of the Craft NumberField box.
+            pos2(b.x0 as f32 - 8.0, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let esc = || {
+            vec![
+                egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        // 1. Rotation max limit: drag inward to ~40°, then Escape restores both limit (90°) and pose (80°) with 0 undo steps.
+        let undo0 = app.s.history().undo_len();
+        let max_pt = field_prefix(&nodes, "Joint maximum angle");
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt), press(max_pt, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt - vec2(100.0, 0.0))]);
+        let (lim_mid, ang_mid, _, _) = read_pose(&app);
+        assert!(lim_mid < 50.0 && ang_mid < 50.0, "live drag clamped limit ({lim_mid}) and pose ({ang_mid})");
+        draw(&mut app, esc());
+        draw(&mut app, vec![press(max_pt - vec2(100.0, 0.0), false)]);
+        draw(&mut app, vec![]);
+        let (lim_after, ang_after, _, _) = read_pose(&app);
+        assert!((lim_after - 90.0).abs() < 0.1, "Escape restored rotation limit ({lim_after})");
+        assert!((ang_after - 80.0).abs() < 0.1, "Escape restored bone angle pose ({ang_after})");
+        assert_eq!(app.s.history().undo_len(), undo0, "cancelled rotation limit drag left no undo step");
+        // 2. Rotation max limit: drag inward then back to 90° and release restores pose (80°) with 0 undo steps.
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt), press(max_pt, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt - vec2(100.0, 0.0))]);
+        assert!(read_pose(&app).1 < 50.0);
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt)]);
+        draw(&mut app, vec![press(max_pt, false)]);
+        draw(&mut app, vec![]);
+        let (lim_back, ang_back, _, _) = read_pose(&app);
+        assert!((lim_back - 90.0).abs() < 0.1 && (ang_back - 80.0).abs() < 0.1, "dragging back restored pose ({lim_back}, {ang_back})");
+        assert_eq!(app.s.history().undo_len(), undo0, "dragging inward and back left no undo step");
+        // 3. X translation max limit: drag inward then Escape restores both limit (90 px) and slide pose (75 px).
+        let x_pt = field_prefix(&nodes, "Joint X translation maximum");
+        draw(&mut app, vec![egui::Event::PointerMoved(x_pt), press(x_pt, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(x_pt - vec2(100.0, 0.0))]);
+        assert!(read_pose(&app).3 < 50.0, "live drag clamped slide pose");
+        draw(&mut app, esc());
+        draw(&mut app, vec![press(x_pt - vec2(100.0, 0.0), false)]);
+        draw(&mut app, vec![]);
+        let (_, _, x_lim_after, slide_after) = read_pose(&app);
+        assert!((x_lim_after - 90.0).abs() < 0.1 && (slide_after - 75.0).abs() < 0.1, "Escape restored X limit ({x_lim_after}) and slide ({slide_after})");
+        assert_eq!(app.s.history().undo_len(), undo0, "cancelled X limit drag left no undo step");
+    }
+
+    /// Keyboard navigation (Shift+Tab and Tab) through the virtualized History list scrolls when
+    /// the first or last drawn row gains focus so steps outside the initial viewport can be reached.
+    #[test]
+    fn history_keyboard_focus_scrolls_to_reach_steps_outside_viewport() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let session = anicraft_engine::Session::new(anicraft_engine::doc::sample::demo());
+        let mut app = App::with_context(&ctx, session, Some(std::path::PathBuf::from("unused.png")));
+        app.run("layer.select", json!({"index": 0}));
+        app.run("edit.select_all", json!({}));
+        for i in 0..24 {
+            app.run("element.translate", json!({"dx": 1.0 + i as f32, "dy": 0.0}));
+        }
+        // Short viewport so only a few rows fit at once; stick_to_bottom starts at the latest steps.
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 180.0));
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| history(app, ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.expect("a11y tree")
+        };
+        let mut tree = draw(&mut app, vec![]);
+        for _ in 0..3 {
+            tree = draw(&mut app, vec![]);
+        }
+        let has_opened = |t: &egui::accesskit::TreeUpdate| t.nodes.iter().any(|(_, n)| n.label() == Some("Opened document"));
+        assert!(!has_opened(&tree), "Opened document row starts scrolled out of the short viewport");
+        let focused_label = |t: &egui::accesskit::TreeUpdate| t.nodes.iter().find(|(id, _)| *id == t.focus).and_then(|(_, n)| n.label().map(str::to_owned));
+        // Focus the top visible row, then walk upward with Shift+Tab until "Opened document" is reached.
+        let shift_tab = vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT }];
+        let tab = vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        // Start from the first visible row in the scroll area by pressing Tab once.
+        let _ = draw(&mut app, tab.clone());
+        tree = draw(&mut app, vec![]);
+        assert!(focused_label(&tree).is_some(), "Tab entered the visible History rows");
+        let mut reached_top = false;
+        for _ in 0..40 {
+            let _ = draw(&mut app, shift_tab.clone());
+            tree = draw(&mut app, vec![]);
+            if focused_label(&tree).as_deref() == Some("Opened document") {
+                reached_top = true;
+                break;
+            }
+        }
+        assert!(reached_top, "Shift+Tab scrolled upward past the initial viewport to Opened document");
+        // Now walk downward with Tab past the top viewport until "Opened document" scrolls back out.
+        let mut scrolled_down = false;
+        for _ in 0..20 {
+            let _ = draw(&mut app, tab.clone());
+            tree = draw(&mut app, vec![]);
+            if !has_opened(&tree) {
+                scrolled_down = true;
+                break;
+            }
+        }
+        assert!(scrolled_down, "Tab scrolled downward past the top viewport to reveal later steps");
     }
 }

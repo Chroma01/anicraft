@@ -280,6 +280,7 @@ impl Widget for Action {
         }
         let label = self.label.text().to_owned();
         let in_menu = egui::containers::menu::is_in_menu(ui);
+        let in_picker = in_menu && ui.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("anicraft_picker"))) == Some(ui.layer_id().id);
         let menu = (!ui.layout().is_horizontal() && in_menu) || self.key.is_some();
         // Menus reduce egui's padding to almost zero. Their inline controls
         // still need room for Craft's button face on both sides of the text.
@@ -371,6 +372,16 @@ impl Widget for Action {
             let keyed = focused && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
             let output = row.show_at(ui, rect);
             let mut response = output.response;
+            if in_picker
+                && self.check.is_none()
+                && let Some(selected) = self.selected
+            {
+                ui.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_role(egui::accesskit::Role::ListBoxOption);
+                    node.clear_toggled();
+                    node.set_selected(selected);
+                });
+            }
             if let Some(key) = self.key
                 && !key.text().is_empty()
             {
@@ -417,8 +428,11 @@ impl Widget for Action {
         if response.id != id {
             unexposed_while_sizing(ui, rect, response.id);
         }
+        if in_menu && response.gained_focus() {
+            response.scroll_to_me(None);
+        }
         // A keyboard choice or command has no pointer release to dismiss the list.
-        if in_menu && response.clicked() && ui.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("anicraft_picker"))) == Some(ui.layer_id().id) {
+        if in_picker && response.clicked() {
             ui.close();
         }
         response
@@ -583,6 +597,7 @@ impl Picker {
             .max_height_from_constrain(true)
             .style(egui::style::StyleModifier::default())
             .show(|ui| {
+                ui.data_mut(|d| d.insert_temp(egui::Id::unique("anicraft_picker"), list));
                 ui.set_min_width(ui.available_width());
                 egui::ScrollArea::vertical()
                     .max_height(height)
@@ -632,8 +647,29 @@ fn submenu(ui: &mut Ui, label: WidgetText, body: impl FnOnce(&mut Ui)) -> Respon
     size.y = size.y.max(ui.spacing().interact_size.y);
     let (id, rect) = ui.allocate_space(size);
     let backdrop = ui.painter().add(egui::Shape::Noop);
+    let focused = ui.memory(|m| m.has_focus(id));
+    let keyed = focused && (ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) || super::key_activated(ui.ctx()));
+    let access_clicked = super::accesskit_clicked(ui.ctx(), id);
     let output = item().id(id).show_at(ui, rect);
-    let response = output.response;
+    let mut response = output.response;
+    // MenuItem::submenu removes its click and reports keyboard/screen-reader requests via
+    // `opens_submenu`; forward those (not hover) to egui's SubMenu, which opens and focuses its first row.
+    let non_pointer_open = output.opens_submenu && !response.hovered() && !response.clicked_by(egui::PointerButton::Primary);
+    if response.enabled() && (keyed || access_clicked || non_pointer_open) {
+        if keyed {
+            super::clear_key_activated(ui.ctx());
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+            });
+        }
+        if !focused {
+            response.request_focus();
+        }
+        if !response.clicked() {
+            response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+        }
+    }
     let popup = egui::containers::menu::SubMenu::new().show(ui, &response, body);
     if ui.is_enabled() && (popup.is_some() || response.has_focus() || ui.rect_contains_pointer(rect)) {
         let fill = if response.has_focus() { T.accent_dim } else { T.hover };
@@ -2413,5 +2449,142 @@ mod tests {
         let (panel_h, menu_h, _) = run(vec![]);
         assert!((panel_h - 6.0).abs() < 0.5, "panel rule stays 6 pt ({panel_h})");
         assert!(menu_h > 10.0, "Craft menu divider takes Craft's menu separator spacing ({menu_h})");
+    }
+
+    /// Choice rows inside a `Picker` popup expose `Role::ListBoxOption` with `selected` state (and
+    /// no check-box toggled state), while choice/check rows inside real menus keep `MenuItemCheckBox`.
+    #[test]
+    fn picker_choices_expose_listbox_options_and_real_menus_keep_check_items() {
+        use egui::accesskit::{Action as A, ActionRequest, Role, Toggled, TreeId};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 300.));
+        let mut fps = 24u32;
+        let run = |fps: &mut u32, events: Vec<egui::Event>, show_real_menu: bool| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                if show_real_menu {
+                    let anchor = ui.button("Real menu");
+                    egui::Popup::menu(&anchor).open(true).show(|ui| {
+                        ui.add(Action::menu_check(true, "Snap to Grid"));
+                        ui.choice(false, "Normal");
+                    });
+                } else {
+                    Picker::new("a11y_fps_picker").selected_text(format!("{fps} fps")).show_ui(ui, |ui| {
+                        for rate in [12u32, 24, 30] {
+                            ui.choose(fps, rate, format!("{rate} fps"));
+                        }
+                    });
+                }
+            });
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let mut nodes = run(&mut fps, vec![], false);
+        for _ in 0..2 {
+            nodes = run(&mut fps, vec![], false);
+        }
+        let (picker_id, _) = nodes.iter().find(|(_, n)| n.role() == Role::ComboBox).expect("ComboBox");
+        let click =
+            egui::Event::AccessKitActionRequest(ActionRequest { action: A::Click, target_tree: TreeId::ROOT, target_node: *picker_id, data: None });
+        nodes = run(&mut fps, vec![click], false);
+        for _ in 0..2 {
+            nodes = run(&mut fps, vec![], false);
+        }
+        let find = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str| {
+            nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some(label)).cloned().unwrap_or_else(|| panic!("missing {label:?}"))
+        };
+        let opt_12 = find(&nodes, "12 fps");
+        let opt_24 = find(&nodes, "24 fps");
+        assert_eq!(opt_12.role(), Role::ListBoxOption);
+        assert_eq!(opt_12.is_selected(), Some(false));
+        assert_eq!(opt_12.toggled(), None);
+        assert_eq!(opt_24.role(), Role::ListBoxOption);
+        assert_eq!(opt_24.is_selected(), Some(true));
+        assert_eq!(opt_24.toggled(), None);
+        // Real menus still expose MenuItemCheckBox with toggled state.
+        let mut menu_nodes = Vec::new();
+        for _ in 0..3 {
+            menu_nodes = run(&mut fps, vec![], true);
+        }
+        let snap = find(&menu_nodes, "Snap to Grid");
+        let normal = find(&menu_nodes, "Normal");
+        assert_eq!(snap.role(), Role::MenuItemCheckBox);
+        assert_eq!(snap.toggled(), Some(Toggled::True));
+        assert_eq!(normal.role(), Role::MenuItemCheckBox);
+        assert_eq!(normal.toggled(), Some(Toggled::False));
+    }
+
+    /// A submenu inside an egui menu opens from keyboard (Enter, Space, Right) and screen reader
+    /// (AccessKit Click), moves focus to its first enabled row, and closes with Left.
+    #[test]
+    fn submenu_opens_from_keyboard_and_accesskit_and_leaves_with_left() {
+        use egui::accesskit::{Action as A, ActionRequest, Role, TreeId};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500., 300.));
+        let mut ran = false;
+        let run = |ran: &mut bool, events: Vec<egui::Event>, open_menu: bool| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let anchor = ui.button("Menu");
+                let popup_id = anchor.id.with("popup");
+                if open_menu {
+                    egui::Popup::open_id(ui.ctx(), popup_id);
+                }
+                egui::Popup::menu(&anchor).id(popup_id).show(|ui| {
+                    ui.action("First");
+                    ui.submenu("Transform", |ui| {
+                        ui.add_enabled(false, Action::new("Disabled Row"));
+                        if ui.action("Flip Horizontal").clicked() {
+                            *ran = true;
+                        }
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.expect("a11y tree")
+        };
+        let key =
+            |k: egui::Key| vec![egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        let focused_label =
+            |tree: &egui::accesskit::TreeUpdate| tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label().map(str::to_owned));
+        let _ = run(&mut ran, vec![], true);
+        for _ in 0..2 {
+            let _ = run(&mut ran, vec![], false);
+        }
+        // Screen-reader Click on Transform opens the submenu and focuses its first enabled row.
+        let tree = run(&mut ran, vec![], false);
+        let (transform_id, _) = tree.nodes.iter().find(|(_, n)| n.role() == Role::MenuItem && n.label() == Some("Transform")).expect("Transform row");
+        let _ = run(
+            &mut ran,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: A::Click,
+                target_tree: TreeId::ROOT,
+                target_node: *transform_id,
+                data: None,
+            })],
+            false,
+        );
+        let _ = run(&mut ran, vec![], false);
+        let tree = run(&mut ran, vec![], false);
+        assert_eq!(focused_label(&tree).as_deref(), Some("Flip Horizontal"), "AccessKit Click opened Transform and focused its first enabled row");
+        // Left arrow closes the submenu and returns focus to Transform.
+        let _ = run(&mut ran, key(egui::Key::ArrowLeft), false);
+        let _ = run(&mut ran, vec![], false);
+        let tree = run(&mut ran, vec![], false);
+        assert_eq!(focused_label(&tree).as_deref(), Some("Transform"), "Left returned focus to Transform");
+        assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("Flip Horizontal")), "Left closed the submenu");
+        // Space re-opens Transform and focuses Flip Horizontal; Enter runs it.
+        let _ = run(&mut ran, key(egui::Key::Space), false);
+        let _ = run(&mut ran, vec![], false);
+        let tree = run(&mut ran, vec![], false);
+        assert_eq!(focused_label(&tree).as_deref(), Some("Flip Horizontal"), "Space opened Transform and focused its first enabled row");
+        let _ = run(&mut ran, key(egui::Key::Enter), false);
+        assert!(ran, "Enter ran Flip Horizontal");
     }
 }

@@ -942,14 +942,13 @@ pub(crate) fn menu_button(ui: &mut egui::Ui, at: Where, p: Panel, r: Rect, layou
 /// A drag handle must finish its click before opening a menu. The tools grip
 /// and floating strip also open on a primary click, tabs only on context requests.
 pub(crate) fn panel_context(ui: &mut egui::Ui, opener: &egui::Response, at: Where, p: Panel, layout: &Layout, acts: &mut Vec<Act>, clicked: bool) {
-    use craft::ui::contract::overlay::Opener;
     let id = opener.id.with(("panel_actions", wkey(at), p.id()));
-    let requested = crate::interface::context_requested(opener) || Opener::context_release_at(opener).is_some();
-    let mut open = clicked || requested || ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let requested = crate::interface::context_requested(opener) || (opener.interact_rect.is_positive() && opener.secondary_clicked());
+    let mut open = clicked || requested || crate::interface::context_menu_was_open(ui, id);
     if open {
         let menu = Menu::context(crate::i18n::t(p.label()), opener).id(id).open(Bind::bound(&mut open));
         let _ = panel_menu(ui, menu, at, p, layout, acts);
-        ui.data_mut(|d| d.insert_temp(id, open));
+        crate::interface::set_context_menu_open(ui, id, open);
     }
 }
 
@@ -2343,5 +2342,26 @@ mod tests {
         let _ = pass(&mut app, click(float_item));
         let _ = pass(&mut app, Vec::new());
         assert!(app.dock.is_floating(Panel::Timeline), "Timeline floated cleanly without drawing twice in one pass");
+    }
+
+    /// Queued dock actions (such as dropping a floating single-panel window at a new position) are
+    /// applied after `Act::Placed` from floating windows drawn in the same pass, so the stale
+    /// measured position does not overwrite the new drop position.
+    #[test]
+    fn queued_float_move_is_not_overwritten_by_stale_placed_position() {
+        let (mut app, ctx) = app();
+        app.dock_view.inside = true;
+        app.dock.move_to(Panel::Colour, Target::Float(Some([200.0, 150.0])));
+        settle(&ctx, &mut app);
+        // Simulate a pass where the stored float position differs from the egui window's measured rect
+        // (causing `inside` to emit `Act::Placed`), while `pending_acts` moves the same panel to a new spot.
+        let new_pos = [640.0, 320.0];
+        app.dock.floating[0].at = Some([100.0, 100.0]);
+        app.dock_view.pending_acts.push(Act::Move(Panel::Colour, Target::Float(Some(new_pos))));
+        let mut out = ctx.run_ui(input(Vec::new()), |_| {
+            crate::dock_float::floating(&mut app, &ctx);
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.dock.floating[0].at, Some(new_pos), "pending drop position wins over stale Placed");
     }
 }

@@ -14,7 +14,6 @@ use anicraft_engine::cmds_library::entry_json;
 use anicraft_engine::doc::library::MAX_FOLDER_DEPTH;
 use anicraft_engine::doc::{Document, FolderId, LibraryEntry, LibraryItem, SymbolKind};
 use craft::keymap::mnemonic::literal;
-use craft::ui::contract::overlay::Opener;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::menu::{Menu, MenuItem};
 use egui::{Align2, Key, Modifiers, Pos2, Rect, Role, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -655,8 +654,8 @@ fn list_ui(app: &mut App, ui: &mut egui::Ui, list: &[Row], unused: &HashSet<Libr
                 opener.rect = visible;
                 opener.interact_rect = opener.interact_rect.intersect(ui.clip_rect());
                 let menu_id = opener.id.with("library_row_menu");
-                let requested = crate::interface::context_requested(&opener) || Opener::context_release_at(&opener).is_some();
-                let mut open = requested || ui.data(|d| d.get_temp::<bool>(menu_id).unwrap_or(false));
+                let requested = crate::interface::context_requested(&opener) || (opener.interact_rect.is_positive() && opener.secondary_clicked());
+                let mut open = requested || crate::interface::context_menu_was_open(ui, menu_id);
                 if open {
                     crate::interface::menu_scope(ui, |ui| {
                         Menu::context(literal(&row.name), &opener).id(menu_id).open(Bind::bound(&mut open)).show(ui, |ui, _| {
@@ -664,7 +663,7 @@ fn list_ui(app: &mut App, ui: &mut egui::Ui, list: &[Row], unused: &HashSet<Libr
                             context = Some(row.entry);
                         })
                     });
-                    ui.data_mut(|d| d.insert_temp(menu_id, open));
+                    crate::interface::set_context_menu_open(ui, menu_id, open);
                 }
             });
         }
@@ -686,8 +685,8 @@ fn list_ui(app: &mut App, ui: &mut egui::Ui, list: &[Row], unused: &HashSet<Libr
         opener.rect = r.intersect(ui.clip_rect());
         opener.interact_rect = opener.interact_rect.intersect(ui.clip_rect());
         let menu_id = opener.id.with("library_empty_menu");
-        let requested = crate::interface::context_requested(&opener) || Opener::context_release_at(&opener).is_some();
-        let mut open = requested || ui.data(|d| d.get_temp::<bool>(menu_id).unwrap_or(false));
+        let requested = crate::interface::context_requested(&opener) || (opener.interact_rect.is_positive() && opener.secondary_clicked());
+        let mut open = requested || crate::interface::context_menu_was_open(ui, menu_id);
         if open {
             crate::interface::menu_scope(ui, |ui| {
                 Menu::context(tr!("Library"), &opener).id(menu_id).open(Bind::bound(&mut open)).show(ui, |ui, _| {
@@ -701,7 +700,7 @@ fn list_ui(app: &mut App, ui: &mut egui::Ui, list: &[Row], unused: &HashSet<Libr
                     }
                 })
             });
-            ui.data_mut(|d| d.insert_temp(menu_id, open));
+            crate::interface::set_context_menu_open(ui, menu_id, open);
         }
     });
     app.library.context = context;
@@ -1428,5 +1427,52 @@ mod tests {
         pass(&mut app, Vec::new());
         assert!(craft::ui::runtime::overlay::top(&ctx).is_some(), "visible row opened its menu");
         assert_eq!(app.library.sel.len(), 1, "visible row was selected");
+    }
+
+    /// A right-button drag started on one Library row and released over another must not open the
+    /// second row's context menu, and a menu flag must not reopen a row's menu after the row
+    /// disappears for a pass and returns.
+    #[test]
+    fn library_row_context_menu_rejects_drag_release_and_stale_open_flag() {
+        let (ctx, mut app) = app();
+        app.library.sel.clear();
+        let pass = |app: &mut App, events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 600.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| panel(app, ui));
+            out.textures_delta.clear();
+        };
+        for _ in 0..3 {
+            pass(&mut app, Vec::new());
+        }
+        let list = app.library.list_rect.expect("Library list rect recorded");
+        let row_a = pos2(list.center().x, list.top() + TARGET * 0.5);
+        let row_b = pos2(list.center().x, list.top() + TARGET * 1.5);
+        let secondary = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        // Right-button press on row A, drag to row B, release on row B: no menu opens.
+        pass(&mut app, vec![egui::Event::PointerMoved(row_a), secondary(row_a, true)]);
+        pass(&mut app, vec![egui::Event::PointerMoved(row_b)]);
+        pass(&mut app, vec![secondary(row_b, false)]);
+        pass(&mut app, Vec::new());
+        assert!(craft::ui::runtime::overlay::top(&ctx).is_none(), "right-button drag released on row B did not open row B's menu");
+        assert!(app.library.sel.is_empty(), "drag release did not select row B: {:?}", app.library.sel);
+        // Genuine right-click on row A opens its menu.
+        pass(&mut app, vec![egui::Event::PointerMoved(row_a), secondary(row_a, true)]);
+        pass(&mut app, vec![secondary(row_a, false)]);
+        pass(&mut app, Vec::new());
+        assert!(craft::ui::runtime::overlay::top(&ctx).is_some(), "genuine right click on row A opened its menu");
+        // Filter out all rows for a pass (simulating switching documents), then restore the row:
+        // the stale menu flag must not reopen the menu when the row comes back.
+        app.library.filter = "no_match_for_any_row".into();
+        pass(&mut app, Vec::new());
+        app.library.filter.clear();
+        pass(&mut app, Vec::new());
+        pass(&mut app, Vec::new());
+        assert!(craft::ui::runtime::overlay::top(&ctx).is_none(), "menu did not reopen after its row disappeared for a pass");
     }
 }

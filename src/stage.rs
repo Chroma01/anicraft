@@ -6679,6 +6679,80 @@ mod pointer_tests {
         assert!(app.s.history_len() > before, "Flip Horizontal ran");
     }
 
+    /// Regression test: the stage context menu can be navigated with arrow keys alone,
+    /// its Transform submenu opens via Right/Enter, Left leaves it, and Enter invokes a row inside it.
+    #[test]
+    fn stage_context_menu_transform_submenu_works_with_keyboard_alone() {
+        let (mut app, ctx, at) = scene();
+        ctx.enable_accesskit();
+        let mut t = 1.0;
+        let mut frame = |app: &mut App, events: Vec<Event>| {
+            t += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 940.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.expect("a11y tree")
+        };
+        let secondary = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        let key = |k: Key| vec![Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        let focused_label = |tree: &egui::accesskit::TreeUpdate| {
+            tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label().map(str::to_owned))
+        };
+        let has_item = |tree: &egui::accesskit::TreeUpdate, name: &str| {
+            tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label().is_some_and(|l| l.starts_with(name)))
+        };
+        // Open the stage context menu on the selected rectangle, then move pointer away so hover never interferes.
+        let p = at(200.0, 160.0);
+        frame(&mut app, vec![Event::PointerMoved(p)]);
+        frame(&mut app, vec![secondary(p, true)]);
+        frame(&mut app, vec![secondary(p, false)]);
+        let tree = frame(&mut app, vec![Event::PointerMoved(Pos2::ZERO)]);
+        assert!(has_item(&tree, "Transform"), "stage context menu opened");
+        assert!(!has_item(&tree, "Flip Horizontal"), "Transform submenu starts closed");
+        // Navigate down with ArrowDown until Transform has focus (each key settles on the next pass).
+        let mut tree = frame(&mut app, Vec::new());
+        for _ in 0..12 {
+            let _ = frame(&mut app, key(Key::ArrowDown));
+            tree = frame(&mut app, Vec::new());
+            if focused_label(&tree).as_deref() == Some("Transform") {
+                break;
+            }
+        }
+        assert_eq!(focused_label(&tree).as_deref(), Some("Transform"), "ArrowDown reached Transform");
+        // Right enters Transform and focuses its first enabled row (Rotate 90° CW).
+        let _ = frame(&mut app, key(Key::ArrowRight));
+        let _ = frame(&mut app, Vec::new());
+        let tree = frame(&mut app, Vec::new());
+        assert!(has_item(&tree, "Flip Horizontal"), "Right opened Transform submenu");
+        assert_eq!(focused_label(&tree).as_deref(), Some("Rotate 90° CW"), "focus landed on Transform's first row");
+        // Left leaves Transform back to its opener row and closes the submenu.
+        let _ = frame(&mut app, key(Key::ArrowLeft));
+        let _ = frame(&mut app, Vec::new());
+        let tree = frame(&mut app, Vec::new());
+        assert_eq!(focused_label(&tree).as_deref(), Some("Transform"), "Left returned to Transform");
+        assert!(!has_item(&tree, "Flip Horizontal"), "Left closed Transform submenu");
+        // Enter opens Transform again; ArrowDown twice reaches Flip Horizontal; Enter runs it.
+        let _ = frame(&mut app, key(Key::Enter));
+        let _ = frame(&mut app, Vec::new());
+        let tree = frame(&mut app, Vec::new());
+        assert_eq!(focused_label(&tree).as_deref(), Some("Rotate 90° CW"));
+        let _ = frame(&mut app, key(Key::ArrowDown));
+        let _ = frame(&mut app, Vec::new());
+        let _ = frame(&mut app, key(Key::ArrowDown));
+        let tree = frame(&mut app, Vec::new());
+        assert_eq!(focused_label(&tree).as_deref(), Some("Flip Horizontal"), "ArrowDown reached Flip Horizontal");
+        let before = app.s.history_len();
+        let _ = frame(&mut app, key(Key::Enter));
+        let tree = frame(&mut app, Vec::new());
+        assert!(app.s.history_len() > before, "Enter ran Flip Horizontal");
+        assert!(!has_item(&tree, "Transform"), "invoking the submenu row closed the context menu");
+    }
+
     /// Edit Multiple Frames opens Transform and Align through a shared submenu.
     #[test]
     fn edit_multiple_frames_menu_submenu_openers_are_menu_items_and_open() {

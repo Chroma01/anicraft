@@ -163,6 +163,38 @@ pub use controls::{Action, EditorUi, Picker, caption, error_notice, hang, hung, 
 mod fields;
 pub use fields::{Input, LIVE_EDITS, Number, edit_ended, entered, escaped, number_committed};
 
+pub fn context_menu_was_open(ui: &egui::Ui, id: Id) -> bool {
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data(|d| d.get_temp::<(bool, u64)>(id)).is_some_and(|(open, last)| open && last.saturating_add(1) == pass)
+}
+
+/// Record whether a lazily-built context menu stays open after this pass.
+pub fn set_context_menu_open(ui: &egui::Ui, id: Id, open: bool) {
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data_mut(|d| {
+        if open {
+            d.insert_temp(id, (true, pass));
+        } else {
+            d.remove_temp::<(bool, u64)>(id);
+        }
+    });
+}
+
+pub(crate) fn key_activated(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<u64>(Id::unique("anicraft_pass_key_activate"))) == Some(ctx.cumulative_pass_nr())
+}
+
+pub(crate) fn clear_key_activated(ctx: &Context) {
+    ctx.data_mut(|d| d.remove_temp::<u64>(Id::unique("anicraft_pass_key_activate")));
+}
+
+pub(crate) fn accesskit_clicked(ctx: &Context, id: Id) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    let target = id.accesskit_id();
+    ctx.data(|d| d.get_temp::<(u64, Vec<egui::accesskit::NodeId>)>(Id::unique("anicraft_pass_access_clicks")))
+        .is_some_and(|(at, targets)| at == pass && targets.contains(&target))
+}
+
 /// egui owns the focus order in its popups and modal layers. Record the traversal
 /// before Craft handles input, then apply it after its focus pass.
 struct HostNavigation;
@@ -175,22 +207,54 @@ impl egui::plugin::Plugin for HostNavigation {
     fn input_hook(&mut self, ctx: &Context, raw: &mut egui::RawInput) {
         use egui::{Event, FocusDirection, Key};
         let popup = egui::Popup::is_any_open(ctx);
-        let picker = popup && ctx.data(|d| d.get_temp::<Id>(Id::unique("anicraft_picker"))).is_some_and(|id| egui::Popup::is_id_open(ctx, id));
         if !popup && ctx.memory(|m| m.top_modal_layer().is_none()) {
             return;
         }
+        // Record AccessKit Click targets and unmodified Enter/Space before Craft consumes them,
+        // so submenu rows in egui menus can distinguish keyboard/screen-reader opens from hover.
+        let mut access_clicks = Vec::new();
+        let mut key_activate = false;
+        for event in &raw.events {
+            match event {
+                Event::AccessKitActionRequest(req) if req.action == egui::accesskit::Action::Click => {
+                    access_clicks.push(req.target_node);
+                }
+                Event::Key { key: Key::Enter | Key::Space, pressed: true, modifiers, .. } if !modifiers.any() => {
+                    key_activate = true;
+                }
+                _ => {}
+            }
+        }
+        if !access_clicks.is_empty() || key_activate {
+            ctx.data_mut(|d| {
+                if !access_clicks.is_empty() {
+                    d.insert_temp(Id::unique("anicraft_raw_access_clicks"), access_clicks);
+                }
+                if key_activate {
+                    d.insert_temp(Id::unique("anicraft_raw_key_activate"), true);
+                }
+            });
+        }
+        // Pass all four plain arrows on for every open egui menu/popup, except while a text field
+        // inside it has focus or the focused widget explicitly locks that arrow axis (menu bar, flyouts).
+        let editing_text = ctx.text_edit_focused();
+        let filter = ctx.memory(|m| m.focus_lock_filter()).unwrap_or_default();
+        let vertical = popup && !editing_text && !filter.vertical_arrows;
+        let horizontal = popup && !editing_text && !filter.horizontal_arrows;
         raw.events.retain(|event| {
             let Event::Key { key, pressed: true, modifiers, .. } = event else { return true };
             let direction = match key {
                 Key::Tab if modifiers.shift_only() => FocusDirection::Previous,
                 Key::Tab if !modifiers.any() => FocusDirection::Next,
-                Key::ArrowDown if picker && !modifiers.any() => FocusDirection::Down,
-                Key::ArrowUp if picker && !modifiers.any() => FocusDirection::Up,
+                Key::ArrowDown if vertical && !modifiers.any() => FocusDirection::Down,
+                Key::ArrowUp if vertical && !modifiers.any() => FocusDirection::Up,
+                Key::ArrowRight if horizontal && !modifiers.any() => FocusDirection::Right,
+                Key::ArrowLeft if horizontal && !modifiers.any() => FocusDirection::Left,
                 _ => return true,
             };
             let tab = (*key == Key::Tab).then(|| event.clone());
             ctx.data_mut(|d| d.insert_temp(Id::unique("anicraft_navigation"), (direction, tab)));
-            // A picker arrow moves focus. It must not also step a number on the way out.
+            // A popup arrow moves focus. It must not also step a number on the way out.
             false
         });
     }
@@ -214,8 +278,15 @@ impl egui::plugin::Plugin for EditorKeys {
     }
     fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx();
+        let pass = ctx.cumulative_pass_nr();
         use craft::ui::runtime::keys::{Intent, with_window_intents};
         type Traversal = (egui::FocusDirection, Option<egui::Event>);
+        if let Some(clicks) = ctx.data_mut(|d| d.remove_temp::<Vec<egui::accesskit::NodeId>>(Id::unique("anicraft_raw_access_clicks"))) {
+            ctx.data_mut(|d| d.insert_temp(Id::unique("anicraft_pass_access_clicks"), (pass, clicks)));
+        }
+        if ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique("anicraft_raw_key_activate"))).unwrap_or(false) {
+            ctx.data_mut(|d| d.insert_temp(Id::unique("anicraft_pass_key_activate"), pass));
+        }
         let preceding = ctx.data_mut(|d| {
             let key = Id::unique("anicraft_preceding_stop");
             let stop = d.get_temp::<(Id, Id)>(key);
@@ -293,6 +364,49 @@ mod tests {
             let nav = ctx.data_mut(|d| d.remove_temp::<(FocusDirection, Option<Event>)>(Id::unique("anicraft_navigation")));
             assert_eq!(nav, Some((direction, None)));
         }
+    }
+
+    #[test]
+    fn open_egui_menus_forward_all_four_plain_arrows_unless_text_or_locked() {
+        use egui::plugin::Plugin;
+        use egui::{Event, FocusDirection, Key, Modifiers};
+
+        let ctx = Context::default();
+        let popup = Id::unique("test_context_menu");
+        egui::Popup::open_id(&ctx, popup);
+        let press = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        for (key, direction) in [
+            (Key::ArrowDown, FocusDirection::Down),
+            (Key::ArrowUp, FocusDirection::Up),
+            (Key::ArrowRight, FocusDirection::Right),
+            (Key::ArrowLeft, FocusDirection::Left),
+        ] {
+            let mut input = egui::RawInput { events: vec![press(key, Modifiers::NONE)], ..Default::default() };
+            HostNavigation.input_hook(&ctx, &mut input);
+            assert!(input.events.is_empty(), "plain {key:?} is routed for menu navigation");
+            let nav = ctx.data_mut(|d| d.remove_temp::<(FocusDirection, Option<Event>)>(Id::unique("anicraft_navigation")));
+            assert_eq!(nav, Some((direction, None)));
+        }
+        // When a widget inside the popup holds a text edit focus, arrows stay with the field.
+        let mut buf = String::from("abc");
+        let mut edit_id = Id::NULL;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let r = ui.text_edit_singleline(&mut buf);
+            edit_id = r.id;
+            r.request_focus();
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = ui.text_edit_singleline(&mut buf);
+        });
+        out.textures_delta.clear();
+        assert!(ctx.text_edit_focused(), "text edit is focused");
+        let ev = press(Key::ArrowLeft, Modifiers::NONE);
+        let mut input = egui::RawInput { events: vec![ev.clone()], ..Default::default() };
+        HostNavigation.input_hook(&ctx, &mut input);
+        assert_eq!(input.events, vec![ev], "focused text edit keeps its arrow keys");
+        assert!(ctx.data(|d| d.get_temp::<(FocusDirection, Option<Event>)>(Id::unique("anicraft_navigation"))).is_none());
+        ctx.memory_mut(|m| m.surrender_focus(edit_id));
     }
 
     /// Selected text in a Craft field is highlighted as the editor's egui fields highlight it
