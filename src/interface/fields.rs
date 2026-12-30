@@ -105,6 +105,15 @@ pub fn number_committed(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("anicraft_number_commit"))) == Some(ctx.cumulative_pass_nr())
 }
 
+/// Scrub state while the pointer drags on a [`Number`] prefix area.
+#[derive(Clone, Copy, Default)]
+struct PrefixScrub {
+    start: f64,
+    acc: f64,
+    origin: egui::Pos2,
+    moved: bool,
+}
+
 impl<N: Numeric> Widget for Number<'_, N> {
     fn ui(self, ui: &mut Ui) -> Response {
         // Array preview history observes egui's drag id and text focus on each
@@ -133,6 +142,10 @@ impl<N: Numeric> Widget for Number<'_, N> {
         let prefix_width = if self.prefix.is_empty() { 0. } else { width(&self.prefix) };
         let size = egui::vec2(width(&number) + prefix_width + 2. * ui.spacing().button_padding.x, ui.spacing().interact_size.y);
         let (id, mut rect) = ui.allocate_space(size.max(ui.spacing().interact_size));
+        let mut shown = old;
+        let mut prefix_resp = None;
+        let mut focus_from_prefix = false;
+        let mut prefix_committed = false;
         if prefix_width > 0. {
             let mut label = rect;
             label.max.x = label.left() + prefix_width;
@@ -146,9 +159,75 @@ impl<N: Numeric> Widget for Number<'_, N> {
                 (0.0, T.text_dim)
             };
             ui.painter().text(label.left_center() + egui::vec2(offset, 0.0), egui::Align2::LEFT_CENTER, self.prefix, font(Type::Data), ink);
+            // Sense::drag without FOCUSABLE starts on primary press without adding a duplicate
+            // Click/Focus node in AccessKit: horizontal travel scrubs the number, a stationary
+            // click focuses the field.
+            let resp = ui.interact(label, id.with("prefix"), egui::Sense::drag() - egui::Sense::FOCUSABLE);
+            let state_key = id.with("prefix_scrub");
+            if resp.hovered() && ui.is_enabled() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                let origin = resp.interact_pointer_pos().unwrap_or(label.center());
+                ui.data_mut(|d| d.insert_temp(state_key, PrefixScrub { start: old, acc: 0.0, origin, moved: false }));
+            }
+            if let Some(mut state) = ui.data(|d| d.get_temp::<PrefixScrub>(state_key)) {
+                let escaped = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                    || craft::ui::runtime::keys::with_window_intents(ui.ctx(), false, |queue| queue.take(craft::ui::runtime::keys::Intent::Cancel));
+                if escaped {
+                    shown = state.start;
+                    ui.data_mut(|d| d.remove_temp::<PrefixScrub>(state_key));
+                } else if resp.dragged_by(egui::PointerButton::Primary) {
+                    if let Some(pos) = resp.interact_pointer_pos()
+                        && pos.distance(state.origin) >= 3.0
+                    {
+                        state.moved = true;
+                    }
+                    let dx = f64::from(resp.drag_delta().x);
+                    if state.moved && dx != 0.0 {
+                        if craft::ui::runtime::focus::is_focused(ui.ctx(), id) {
+                            ui.ctx().memory_mut(|m| {
+                                if let Some(focused) = m.focused() {
+                                    m.surrender_focus(focused);
+                                }
+                            });
+                        }
+                        let mods = ui.input(|i| i.modifiers);
+                        let scale = if mods.shift {
+                            10.0
+                        } else if mods.alt {
+                            0.1
+                        } else {
+                            1.0
+                        };
+                        state.acc += dx * self.speed * scale;
+                        let mut next = state.start + state.acc;
+                        if let Some(range) = &self.range {
+                            next = next.clamp(*range.start(), *range.end());
+                        }
+                        if N::INTEGRAL {
+                            next = next.round();
+                        } else {
+                            let factor = 10_f64.powi(digits as i32);
+                            next = (next * factor).round() / factor;
+                        }
+                        shown = next;
+                    }
+                    ui.data_mut(|d| d.insert_temp(state_key, state));
+                } else if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                    ui.data_mut(|d| d.remove_temp::<PrefixScrub>(state_key));
+                    if state.moved {
+                        prefix_committed = true;
+                    } else if resp.interact_pointer_pos().is_none_or(|p| label.contains(p)) {
+                        focus_from_prefix = true;
+                    }
+                } else if resp.drag_stopped() || !ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary)) {
+                    ui.data_mut(|d| d.remove_temp::<PrefixScrub>(state_key));
+                }
+            }
+            prefix_resp = Some(resp);
             rect.min.x = label.max.x;
         }
-        let mut shown = old;
         let mut field = NumberField::named(self.name, Bind::bound(&mut shown))
             .id(id)
             .fit(NumberFit::Value)
@@ -158,6 +237,9 @@ impl<N: Numeric> Widget for Number<'_, N> {
             .submits()
             .cancel_rejected_submit()
             .select_on_focus();
+        if focus_from_prefix {
+            field = field.request_focus(craft::ui::runtime::focus::FocusRequest::Take);
+        }
         if let Some(range) = self.range {
             field = field.range(range);
         }
@@ -175,7 +257,7 @@ impl<N: Numeric> Widget for Number<'_, N> {
         if (edit.submitted && !edit.unparsed) || edit.rejected {
             finish_edit(&r);
         }
-        if edit.events.committed().is_some() {
+        if edit.events.committed().is_some() || prefix_committed {
             let pass = ui.ctx().cumulative_pass_nr();
             ui.data_mut(|d| d.insert_temp(egui::Id::unique("anicraft_number_commit"), pass));
         }
@@ -184,6 +266,9 @@ impl<N: Numeric> Widget for Number<'_, N> {
             if self.value.to_f64() != old {
                 r.mark_changed();
             }
+        }
+        if let Some(prefix) = prefix_resp {
+            r = r.union(prefix);
         }
         r
     }
@@ -369,5 +454,73 @@ mod tests {
         }
         assert_eq!(salted[0], salted[1], "the salted field keeps its identity with widgets added before it");
         assert_ne!(auto[0], auto[1], "an unsalted field's identity follows its place in the row");
+    }
+
+    /// Clicking a number field's prefix focuses the field for typing, and dragging horizontally on
+    /// the prefix scrubs the value and commits on release (Escape restores the starting value).
+    #[test]
+    fn number_prefix_clicks_to_focus_and_drags_to_scrub() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 120.));
+        let mut value = 10.0_f32;
+        let run = |value: &mut f32, events: Vec<egui::Event>| {
+            let (mut whole_rect, mut committed) = (egui::Rect::NOTHING, false);
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                whole_rect = ui.add(Number::new(value).prefix("X ").speed(1.0).range(0.0..=500.0).max_decimals(1).name("Position X")).rect;
+                committed = number_committed(ui.ctx());
+            });
+            out.textures_delta.clear();
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            (whole_rect, committed, nodes)
+        };
+        let _ = run(&mut value, vec![]);
+        let (whole_rect, _, nodes) = run(&mut value, vec![]);
+        // The prefix itself must not add an unnamed clickable/focusable AccessKit node.
+        let bad_nodes: Vec<_> = nodes
+            .iter()
+            .filter(|(_, n)| {
+                (n.supports_action(egui::accesskit::Action::Click) || n.supports_action(egui::accesskit::Action::Focus))
+                    && n.label().is_none_or(str::is_empty)
+                    && n.role() == egui::accesskit::Role::Unknown
+            })
+            .collect();
+        assert!(bad_nodes.is_empty(), "prefix must not add unnamed focus/click nodes: {bad_nodes:?}");
+        // Click on the prefix ("X " at the left edge of whole_rect).
+        let prefix_pt = egui::pos2(whole_rect.left() + 4.0, whole_rect.center().y);
+        let press =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        run(&mut value, vec![egui::Event::PointerMoved(prefix_pt), press(prefix_pt, true)]);
+        run(&mut value, vec![press(prefix_pt, false)]);
+        run(&mut value, vec![]);
+        // Typing replaces the focused, selected value and Enter submits it.
+        run(&mut value, vec![egui::Event::Text("42".into())]);
+        run(
+            &mut value,
+            vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        run(&mut value, vec![]);
+        assert!((value - 42.0).abs() < 0.01, "clicking the prefix focused the field for typing ({value})");
+        // Dragging on the prefix scrubs the value and commits on release.
+        let end_pt = prefix_pt + egui::vec2(25.0, 0.0);
+        run(&mut value, vec![egui::Event::PointerMoved(prefix_pt), press(prefix_pt, true)]);
+        run(&mut value, vec![egui::Event::PointerMoved(end_pt)]);
+        assert!(value > 42.0, "dragging on the prefix increased the value ({value})");
+        let (_, committed, _) = run(&mut value, vec![press(end_pt, false)]);
+        assert!(committed, "releasing a prefix drag commits the edit");
+        let after_drag = value;
+        // Escape during a prefix drag cancels and restores the value.
+        run(&mut value, vec![egui::Event::PointerMoved(prefix_pt), press(prefix_pt, true)]);
+        run(&mut value, vec![egui::Event::PointerMoved(end_pt)]);
+        assert!(value > after_drag, "second drag moved the value ({value} vs {after_drag})");
+        run(
+            &mut value,
+            vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        run(&mut value, vec![press(end_pt, false)]);
+        assert!((value - after_drag).abs() < 0.01, "Escape during prefix drag restored {after_drag} (got {value})");
     }
 }

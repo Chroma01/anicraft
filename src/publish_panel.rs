@@ -594,8 +594,9 @@ fn range_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, r: FrameRange) 
             ui.caption(text(Type::Data, format!("1–{total}")));
             return;
         }
-        let mut from = r.from.unwrap_or(0) + 1;
-        let mut to = r.to.unwrap_or(total.saturating_sub(1)) + 1;
+        let last = total.saturating_sub(1);
+        let mut to = r.to.unwrap_or(last).min(last) + 1;
+        let mut from = r.from.unwrap_or(0).min(last).min(to.saturating_sub(1)) + 1;
         if ui.add(crate::interface::Number::new(&mut from).range(1..=to.max(1)).speed(0.2).name(tr!("First frame"))).changed() {
             set(app, f, "from", json!(from - 1), true);
         }
@@ -1291,5 +1292,39 @@ mod tests {
         draw(&mut app, vec![click(row)]);
         draw(&mut app, vec![]);
         assert_eq!(app.s.doc.publish.video.encoding.h264_profile, Some(VideoProfile::Baseline), "the chosen profile is stored");
+    }
+
+    /// When a movie is shortened below a stored publish range (e.g. 1..100 shortened to 60 frames),
+    /// Publish Settings clamps both ends to the movie's frame count before showing them.
+    #[test]
+    fn publish_range_clamps_last_frame_when_movie_is_shortened() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let mut app = App::with_context(&ctx, Session::new(sample::demo()), Some(std::path::PathBuf::from("unused.png")));
+        // Extend the movie to 100 frames and set a 1..100 GIF publish range.
+        app.run("timeline.goto", json!({"frame": 99}));
+        app.run("timeline.insert_keyframe", json!({}));
+        assert_eq!(app.s.doc.frame_count(), 100);
+        app.run("publish.settings_set", json!({"format": "gif", "enabled": true, "from": 0, "to": 99}));
+        // Shorten the movie back to 60 frames (removing frames 60..100).
+        for _ in 0..40 {
+            app.run("timeline.goto", json!({"frame": 60}));
+            app.run("timeline.remove_frame", json!({}));
+        }
+        assert_eq!(app.s.doc.frame_count(), 60);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 1200.0));
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| options(&mut app, ui, PublishFormat::Gif));
+            out.textures_delta.clear();
+            nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        }
+        let first = nodes.iter().find(|(_, n)| n.label() == Some("First frame") && n.numeric_value().is_some()).expect("First frame");
+        let last = nodes.iter().find(|(_, n)| n.label() == Some("Last frame") && n.numeric_value().is_some()).expect("Last frame");
+        assert_eq!(first.1.numeric_value(), Some(1.0), "first frame stays 1");
+        assert_eq!(last.1.numeric_value(), Some(60.0), "last frame is clamped to the 60-frame movie");
     }
 }
