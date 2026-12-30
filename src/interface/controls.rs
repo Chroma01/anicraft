@@ -473,10 +473,45 @@ fn face(label: &str, in_menu: bool, fill: Option<Color32>, small: bool) -> Butto
 
 /// Craft's Button and ToggleButton sense a primary click and focus only (no `Sense::CONTEXT_CLICK`),
 /// so a right-click on a command chip never reaches `Response::context_menu` or `secondary_clicked`.
-/// The pointer button is still egui input, so report it for the widget under the pointer.
+/// The pointer button is still egui input, so report it when both press and release land in the
+/// same enabled control.
 fn with_secondary_click(ui: &Ui, mut response: Response) -> Response {
-    if ui.rect_contains_pointer(response.rect) && response.enabled() && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)) {
-        response.flags.insert(egui::response::Flags::CLICKED);
+    let key = response.id.with("anicraft_secondary_press");
+    let clipped = ui.clip_rect().intersect(response.rect);
+    let global_rect = ui.ctx().layer_transform_to_global(ui.layer_id()).map_or(clipped, |t| t * clipped);
+    let (press_pos, clicked, down) = ui.input(|i| {
+        let press_pos = i
+            .events
+            .iter()
+            .find_map(|e| match *e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. } => Some(pos),
+                _ => None,
+            })
+            .or_else(|| {
+                i.pointer
+                    .button_pressed(egui::PointerButton::Secondary)
+                    .then(|| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()))
+                    .flatten()
+            });
+        (press_pos, i.pointer.button_clicked(egui::PointerButton::Secondary), i.pointer.button_down(egui::PointerButton::Secondary))
+    });
+    if let Some(pos) = press_pos {
+        let in_row = response.enabled() && global_rect.is_positive() && global_rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
+        ui.data_mut(|d| {
+            if in_row {
+                d.insert_temp(key, true);
+            } else {
+                d.remove_temp::<bool>(key);
+            }
+        });
+    }
+    if clicked {
+        let started_here = ui.data_mut(|d| d.remove_temp::<bool>(key)).unwrap_or(false);
+        if started_here && response.enabled() && ui.rect_contains_pointer(response.rect) {
+            response.flags.insert(egui::response::Flags::CLICKED);
+        }
+    } else if !down {
+        ui.data_mut(|d| d.remove_temp::<bool>(key));
     }
     response
 }
@@ -2586,5 +2621,71 @@ mod tests {
         assert_eq!(focused_label(&tree).as_deref(), Some("Flip Horizontal"), "Space opened Transform and focused its first enabled row");
         let _ = run(&mut ran, key(egui::Key::Enter), false);
         assert!(ran, "Enter ran Flip Horizontal");
+    }
+
+    /// A secondary press near the edge of one choice row that moves a few points into the neighbor
+    /// row before release must not open the neighbor's context menu; press and release inside the
+    /// same row opens that row's menu.
+    #[test]
+    fn secondary_click_requires_press_and_release_in_the_same_row() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 200.));
+        let secondary =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+        let run = |events: Vec<egui::Event>| {
+            let (mut rect_a, mut rect_b) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+            let (mut clicked_a, mut clicked_b) = (false, false);
+            let (mut menu_a, mut menu_b) = (false, false);
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let a = ui.choice(false, "Step 1");
+                rect_a = a.rect;
+                clicked_a = a.secondary_clicked();
+                a.context_menu(|ui| {
+                    menu_a = true;
+                    ui.action("Save Step 1");
+                });
+                let b = ui.choice(false, "Step 2");
+                rect_b = b.rect;
+                clicked_b = b.secondary_clicked();
+                b.context_menu(|ui| {
+                    menu_b = true;
+                    ui.action("Save Step 2");
+                });
+            });
+            out.textures_delta.clear();
+            (rect_a, rect_b, clicked_a, clicked_b, menu_a, menu_b)
+        };
+        let _ = run(vec![]);
+        let (rect_a, rect_b, ..) = run(vec![]);
+        // Press near the bottom edge of Step 1, drift 3 pt down into Step 2 (within click distance), and release.
+        let edge_a = egui::pos2(rect_a.center().x, rect_a.bottom() - 1.5);
+        let edge_b = egui::pos2(rect_b.center().x, rect_b.top() + 1.5);
+        assert!(edge_a.distance(edge_b) < 5.0, "drift stays within egui's click threshold");
+        run(vec![egui::Event::PointerMoved(edge_a), secondary(edge_a, true)]);
+        let (_, _, clicked_a, clicked_b, _, _) = run(vec![egui::Event::PointerMoved(edge_b), secondary(edge_b, false)]);
+        let (_, _, _, _, menu_a, menu_b) = run(vec![]);
+        assert!(!clicked_a && !clicked_b, "cross-row press/release triggers neither row");
+        assert!(!menu_a && !menu_b, "drifting across a row edge must not open the neighbor's menu");
+
+        // Same-frame press on Step 1 + drift into Step 2 + release on Step 2 also stays closed
+        // (including after Craft's one-press hook delivers the held release on the follow-up pass).
+        let (_, _, c1a, c1b, m1a, m1b) =
+            run(vec![egui::Event::PointerMoved(edge_a), secondary(edge_a, true), egui::Event::PointerMoved(edge_b), secondary(edge_b, false)]);
+        let (_, _, c2a, c2b, m2a, m2b) = run(vec![]);
+        let (_, _, _, _, m3a, m3b) = run(vec![]);
+        assert!(!c1a && !c1b && !c2a && !c2b, "same-frame cross-row press/release triggers neither row");
+        assert!(!m1a && !m1b && !m2a && !m2b && !m3a && !m3b, "same-frame cross-row release stays closed");
+
+        // Pressing and releasing inside Step 1 opens Step 1's context menu.
+        let center_a = rect_a.center();
+        run(vec![egui::Event::PointerMoved(center_a), secondary(center_a, true)]);
+        let (_, _, clicked_a, clicked_b, _, _) = run(vec![secondary(center_a, false)]);
+        let (_, _, _, _, menu_a, menu_b) = run(vec![]);
+        assert!(clicked_a && !clicked_b, "in-row secondary click hits Step 1 only");
+        assert!(menu_a && !menu_b, "in-row secondary click opened Step 1's context menu");
     }
 }

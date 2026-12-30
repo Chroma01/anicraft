@@ -2351,14 +2351,14 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
     let in_motion = here.is_some_and(|k| k.motion.is_some());
     if in_motion {
         crate::interface::Picker::new("tl_kind").width(120.0).selected_text(tr!("Motion tween")).show_ui(ui, |ui| {
-            if ui.choice(false, tr!("Motion Editor")).on_hover_text(tr!("Edit the property curves")).clicked() {
+            if ui.action(tr!("Motion Editor")).on_hover_text(tr!("Edit the property curves")).clicked() {
                 app.show_panel(crate::dock::Panel::MotionEditor);
             }
             ui.rule();
             if ui.choice(false, tr!("Classic tween")).on_hover_text(tr!("Tween to the next keyframe instead")).clicked() {
                 app.run("timeline.create_tween", json!({}));
             }
-            if ui.choice(false, tr!("Remove tween")).clicked() {
+            if ui.action(tr!("Remove tween")).clicked() {
                 app.invoke("timeline.remove_tween");
             }
         })
@@ -2387,7 +2387,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                     app.invoke("timeline.create_motion_tween");
                 }
                 ui.rule();
-                if ui.choice(false, tr!("Remove tween")).clicked() {
+                if ui.action(tr!("Remove tween")).clicked() {
                     app.invoke("timeline.remove_tween");
                 }
             })
@@ -2409,7 +2409,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                 }
                 if app.frame_sel.is_some_and(|s| s.has_tweens(&app.s.timeline().layers)) {
                     ui.rule();
-                    if ui.choice(false, tr!("Remove tween")).clicked() {
+                    if ui.action(tr!("Remove tween")).clicked() {
                         app.invoke("timeline.remove_tween");
                     }
                 }
@@ -3517,5 +3517,73 @@ mod tests {
         assert_eq!(app.s.frame, 3);
         click(&ctx, &mut app, pos2(x(12), y), Modifiers::NONE);
         assert_eq!(app.s.frame, 7);
+    }
+
+    /// The timeline's tween pickers expose tween kinds as `ListBoxOption`s and commands
+    /// ("Motion Editor" and "Remove tween") as menu actions rather than unselected options.
+    #[test]
+    fn tween_pickers_expose_commands_as_actions_not_options() {
+        use egui::accesskit::{Action as A, ActionRequest, Role, TreeId};
+        let open_tween_picker = |setup: fn(&mut App)| {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = App::with_context(&ctx, anicraft_engine::Session::new(anicraft_engine::doc::sample::demo()), Some(std::path::PathBuf::from("unused.png")));
+            setup(&mut app);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0));
+            let pass = |app: &mut App, events: Vec<egui::Event>| {
+                crate::interface::before_input(&ctx, 1.0);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    ui.horizontal(|ui| header_tools(app, ui, 800.0));
+                });
+                out.textures_delta.clear();
+                out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+            };
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                nodes = pass(&mut app, vec![]);
+            }
+            let (combo_id, _) = nodes.iter().find(|(_, n)| n.role() == Role::ComboBox && n.label() == Some("Tween")).expect("Tween ComboBox");
+            let click = egui::Event::AccessKitActionRequest(ActionRequest { action: A::Click, target_tree: TreeId::ROOT, target_node: *combo_id, data: None });
+            let _ = pass(&mut app, vec![click]);
+            for _ in 0..3 {
+                nodes = pass(&mut app, vec![]);
+            }
+            nodes
+        };
+        let find = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str| {
+            nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some(label)).cloned().unwrap_or_else(|| panic!("missing {label:?}"))
+        };
+
+        // 1. Classic tween picker: kinds are options, "Remove tween" is a command action.
+        let classic = open_tween_picker(|app| {
+            app.run("layer.select", json!({"index": 0}));
+            app.s.set_frame(0);
+        });
+        let ct = find(&classic, "Classic tween");
+        assert_eq!((ct.role(), ct.is_selected(), ct.toggled()), (Role::ListBoxOption, Some(true), None));
+        let remove = find(&classic, "Remove tween");
+        assert_eq!((remove.role(), remove.is_selected(), remove.toggled()), (Role::MenuItem, None, None));
+
+        // 2. Motion tween picker: "Motion Editor" and "Remove tween" are command actions.
+        let motion = open_tween_picker(|app| {
+            app.open_panel(Some("motion"));
+        });
+        for cmd in ["Motion Editor", "Remove tween"] {
+            let n = find(&motion, cmd);
+            assert_eq!((n.role(), n.is_selected(), n.toggled()), (Role::MenuItem, None, None), "{cmd} should be an action");
+        }
+        let ct = find(&motion, "Classic tween");
+        assert_eq!((ct.role(), ct.is_selected(), ct.toggled()), (Role::ListBoxOption, Some(false), None));
+
+        // 3. Create tween picker with a tween inside the frame selection: "Remove tween" is an action.
+        let create = open_tween_picker(|app| {
+            app.run("layer.select", json!({"index": 0}));
+            let layer = app.s.layer;
+            let end = app.s.doc.frame_count();
+            app.s.set_frame(end);
+            app.frame_sel = Some(FrameSel { anchor: (layer, 0), head: (layer, end) });
+        });
+        let remove = find(&create, "Remove tween");
+        assert_eq!((remove.role(), remove.is_selected(), remove.toggled()), (Role::MenuItem, None, None));
     }
 }

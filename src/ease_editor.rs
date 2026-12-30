@@ -281,7 +281,12 @@ fn thumb(ui: &mut egui::Ui, e: &Easing, on: bool, name: &str) -> egui::Response 
     let p = ui.painter();
     p.rect_filled(rect, T.rc(), if on { T.accent_dim } else if resp.hovered() { T.hover } else { T.field });
     plot(p, rect.shrink(4.0), e, -0.35, 1.35, Stroke::new(1.5, if on { T.accent_text } else { T.tween }));
-    a11y::control(ui, &resp, Role::Button, name, Some(on));
+    a11y::control(ui, &resp, Role::Button, name, None);
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        node.set_role(egui::accesskit::Role::ListBoxOption);
+        node.clear_toggled();
+        node.set_selected(on);
+    });
     if resp.clicked() {
         ui.close();
     }
@@ -873,5 +878,50 @@ mod tests {
         app.run("layer.new", json!({}));
         open_here(&mut app);
         assert!(app.ease.is_none());
+    }
+
+    /// Every selectable ease in the easing picker—built-in rows, curve thumbnails, and saved
+    /// eases—exposes `Role::ListBoxOption` with `selected` state (and no toggled button state),
+    /// while the "Edit Ease…" command stays a menu item.
+    #[test]
+    fn ease_picker_exposes_curve_thumbnails_as_listbox_options_with_selected_state() {
+        use egui::accesskit::{Action as A, ActionRequest, Role as AkRole, TreeId};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = app(&ctx);
+        app.run("ease.save", json!({"name": "My Bounce", "easing": {"classic": 40}}));
+        let current = Easing::preset(EaseFamily::Quad, EaseDir::In);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 700.0));
+        let pass = |app: &App, events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let _ = picker(app, ui, "a11y_ease_picker", &current, 170.0, "Easing");
+            });
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = pass(&app, vec![]);
+        }
+        let (combo_id, _) = nodes.iter().find(|(_, n)| n.role() == AkRole::ComboBox && n.label() == Some("Easing")).expect("Easing ComboBox");
+        let click = egui::Event::AccessKitActionRequest(ActionRequest { action: A::Click, target_tree: TreeId::ROOT, target_node: *combo_id, data: None });
+        let _ = pass(&app, vec![click]);
+        for _ in 0..3 {
+            nodes = pass(&app, vec![]);
+        }
+        let find = |label: &str| {
+            nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some(label)).cloned().unwrap_or_else(|| panic!("missing {label:?}"))
+        };
+        for (label, selected) in [("No Ease", false), ("Quad In", true), ("Quad Out", false), ("My Bounce", false)] {
+            let node = find(label);
+            assert_eq!(node.role(), AkRole::ListBoxOption, "{label} should be ListBoxOption");
+            assert_eq!(node.is_selected(), Some(selected), "{label} selected state");
+            assert_eq!(node.toggled(), None, "{label} must not expose toggled state");
+        }
+        let edit = find("Edit Ease…");
+        assert_eq!(edit.role(), AkRole::MenuItem, "Edit Ease… command is a menu item");
+        assert_eq!(edit.is_selected(), None);
+        assert_eq!(edit.toggled(), None);
     }
 }
