@@ -5143,6 +5143,9 @@ impl App {
                 // What the prompt offers (a name to change) is selected: typing replaces it.
                 let r = ui.add(crate::interface::Input::new(&mut p.text).desired_width(f32::INFINITY).name(title).focus_selected_once(p.focus));
                 p.focus &= !crate::interface::holds_focus(&r);
+                if p.focus && ui.is_sizing_pass() {
+                    ui.ctx().request_discard("focus the measured prompt before the next keystroke"); // i18n-exempt: egui debug reason
+                }
                 if crate::interface::entered(&r) {
                     submit = true;
                 }
@@ -5937,6 +5940,48 @@ mod clipboard_key_tests {
     fn input(modifiers: Modifiers, events: Vec<Event>) -> RawInput {
         let events = std::iter::once(Event::ModifiersChanged(modifiers)).chain(events).collect();
         RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 940.0))), events, ..Default::default() }
+    }
+
+    #[test]
+    fn rename_from_the_palette_accepts_the_first_keystroke_after_layout() {
+        use eframe::App as _;
+
+        for replace in [false, true] {
+            let (ctx, mut app) = app();
+            let send = |app: &mut App, events| {
+                let mut raw = input(Modifiers::NONE, events);
+                app.raw_input_hook(&ctx, &mut raw);
+                frame(&ctx, app, raw);
+            };
+            let enter = |pressed| Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+            for _ in 0..3 {
+                send(&mut app, vec![]);
+            }
+            app.palette = Some(crate::dialogs::Palette::default());
+            for _ in 0..4 {
+                send(&mut app, vec![]);
+            }
+            send(&mut app, vec![Event::Text("Rename Layer".into())]);
+            for _ in 0..2 {
+                send(&mut app, vec![]);
+            }
+            send(&mut app, vec![enter(true), enter(false)]);
+            let prompt = app.prompt.as_ref().expect("the palette opened a prompt");
+            assert_eq!(prompt.cmd, "layer.rename");
+            let original = prompt.text.clone();
+
+            // The window first runs on the following frame. Its sizing pass must not
+            // cost another frame of typing, nor consume the Enter that opened it.
+            send(&mut app, vec![]);
+            assert!(app.prompt.is_some());
+            if replace {
+                send(&mut app, vec![Event::Text("New name".into())]);
+            }
+            send(&mut app, vec![enter(true), enter(false)]);
+            assert!(app.prompt.is_none(), "Enter accepts the prompt immediately");
+            assert_eq!(app.s.active_layer().unwrap().name, if replace { "New name" } else { original.as_str() });
+            assert!(!app.playing);
+        }
     }
 
     /// In a browser the editor keeps from the browser the keys of its shortcut table as the user
