@@ -627,7 +627,7 @@ fn instance_tab(app: &mut App, ui: &mut egui::Ui, e: &Element) {
         // A Craft menu from production's opener: the first event takes the focus when it opens, the arrows, Home
         // and End rove it, Escape gives the focus back to Add event.
         let add = ui.action(tr!("Add event"));
-        let menu = Menu::new(tr!("Add event")).id(egui::Id::unique(("anicraft.actions.add_event", e.id.0))).opened_by(&add, Trigger::Press);
+        let menu = Menu::new(tr!("Add event")).id(ui.scope_id().with(("anicraft.actions.add_event", e.id.0))).opened_by(&add, Trigger::Press);
         let shown = crate::interface::menu_scope(ui, |ui| {
             crate::interface::hang(menu, ui, &add).show(ui, |ui, _| {
                 for ev in &unused {

@@ -18,6 +18,7 @@ use egui::{Id, Rect, Sense, Role, pos2, vec2};
 /// Draws every floating window.
 pub fn floating(app: &mut App, ctx: &egui::Context) {
     app.dock_view.drawn.retain(|d| !matches!(d.over, Over::Window(_)));
+    let mut acts = std::mem::take(&mut app.dock_view.pending_acts);
     if app.start.is_some() {
         return;
     }
@@ -25,7 +26,6 @@ pub fn floating(app: &mut App, ctx: &egui::Context) {
     let layout = app.dock.clone();
     app.dock_view.desk.retain(|id, _| floats.iter().any(|f| f.id == *id));
     let own = crate::dock_ui::own_windows(app, ctx);
-    let mut acts = Vec::new();
     for f in &floats {
         if own {
             own_window(app, ctx, f, &layout, &mut acts);
@@ -33,7 +33,10 @@ pub fn floating(app: &mut App, ctx: &egui::Context) {
             inside(app, ctx, f, &layout, &mut acts);
         }
     }
-    apply(app, acts);
+    if apply(app, acts) {
+        ctx.request_repaint();
+    }
+    crate::dock_ui::set_a11y_order(app, ctx);
 }
 
 /// The window's strip: the grip, the tabs, Dock, the menu. Returns its rect.

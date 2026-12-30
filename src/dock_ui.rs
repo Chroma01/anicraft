@@ -108,6 +108,9 @@ pub struct DockView {
     /// Floating panels inside the editor this run, whatever the platform could do (screenshots
     /// of a floating window, which only capture the editor's own window).
     pub inside: bool,
+    /// Actions queued by docked panels this frame, applied after `dock_float::floating` draws from
+    /// the same layout snapshot so no panel is drawn both docked and floating in one pass.
+    pub(crate) pending_acts: Vec<Act>,
 }
 
 /// Floating panels go in windows of their own (else inside the editor, ADR 0062's fallback).
@@ -520,13 +523,16 @@ pub fn workspace(app: &mut App, ui: &mut egui::Ui) -> Vec<crate::tabs::Act> {
     app.dock_view.origin_from(&ctx);
     flyout(app, &ctx, (dock_w, dock_h), &layout, &mut acts);
     drag_and_drop(app, &ctx, &mut acts);
-    apply(app, acts);
-    // Ctrl+F6: the stage, each panel as docked (and floating inside the editor), the tools.
-    let inside = !own_windows(app, &ctx);
+    app.dock_view.pending_acts = acts;
+    stage.inner
+}
+
+/// Ctrl+F6: the stage, each panel as docked (and floating inside the editor), the tools.
+pub(crate) fn set_a11y_order(app: &App, ctx: &egui::Context) {
+    let inside = !own_windows(app, ctx);
     let mut order = vec![Region::Stage];
     order.extend(app.dock.order().into_iter().filter(|p| inside || !app.dock.is_floating(*p)).map(region));
-    a11y::set_order(&ctx, order);
-    stage.inner
+    a11y::set_order(ctx, order);
 }
 
 impl DockView {
@@ -1392,13 +1398,15 @@ pub(crate) fn end_drag(view: &mut DockView) {
     view.from_window = None;
 }
 
-pub(crate) fn apply(app: &mut App, acts: Vec<Act>) {
+pub(crate) fn apply(app: &mut App, acts: Vec<Act>) -> bool {
     if acts.is_empty() {
-        return;
+        return false;
     }
     let mut changed = false;
     let mut placed = false;
+    let mut repaint = false;
     for act in acts {
+        repaint |= !matches!(act, Act::Placed(..));
         match act {
             Act::Show(p) => {
                 if !app.dock.is_shown(p) {
@@ -1498,6 +1506,7 @@ pub(crate) fn apply(app: &mut App, acts: Vec<Act>) {
     } else if placed {
         app.keep_dock_layout();
     }
+    changed || repaint
 }
 
 #[cfg(test)]
@@ -2298,5 +2307,41 @@ mod tests {
         }
         assert_eq!(app.dock.floating[0].size, before);
         assert_eq!(before, Panel::Colour.float_size());
+    }
+
+    /// Floating a docked panel while an egui popup anchored to its header (such as Onion Skin
+    /// Options on the Timeline) is open must not draw the panel twice in one pass, which would
+    /// open two Craft memory stages for the same popup control id.
+    #[test]
+    fn floating_timeline_with_open_onion_menu_does_not_open_duplicate_stages() {
+        use egui::accesskit::{Action as AkAction, ActionRequest, TreeId};
+        let (mut app, ctx) = app();
+        ctx.enable_accesskit();
+        app.open_panel(Some("onionmenu"));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 940.0));
+        let pass = |app: &mut App, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let click = |id| vec![egui::Event::AccessKitActionRequest(ActionRequest { action: AkAction::Click, target_tree: TreeId::ROOT, target_node: id, data: None })];
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = pass(&mut app, Vec::new());
+        }
+        assert!(app.dock.is_open(Panel::Timeline) && !app.dock.is_floating(Panel::Timeline));
+        let tl_menu = nodes
+            .iter()
+            .find_map(|(id, n)| (n.label() == Some("Timeline panel menu")).then_some(*id))
+            .expect("Timeline panel menu");
+        let _ = pass(&mut app, click(tl_menu));
+        nodes = pass(&mut app, Vec::new());
+        let float_item = nodes
+            .iter()
+            .find_map(|(id, n)| (n.label() == Some("Float in a Window")).then_some(*id))
+            .expect("Float in a Window");
+        let _ = pass(&mut app, click(float_item));
+        let _ = pass(&mut app, Vec::new());
+        assert!(app.dock.is_floating(Panel::Timeline), "Timeline floated cleanly without drawing twice in one pass");
     }
 }
