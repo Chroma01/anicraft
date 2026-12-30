@@ -329,15 +329,19 @@ impl Widget for Action {
         // and every option exposes its checked state. (An entry checked on at a level without values, as an
         // egui-hosted menu's is, took the column only on the chosen row: ui-widgets menu/item.rs `mark`.)
         let mark = self.check.or(self.selected);
+        // Plain action rows inside a picker (such as "Remove tween" or "Motion Editor") reserve
+        // the empty mark column so their labels share one left edge with choice rows, while
+        // keeping their MenuItem role without a checked or selected state.
+        let row_mark = mark.or((in_picker && self.check.is_none()).then_some(false));
         // A checked row takes Craft's mark column: allocate the row Craft measures, or its label is elided. The key
         // column is painted past the Craft row's own measure (which has no shortcut), so it is added to it.
-        if menu && let Some(on) = mark {
+        if menu && let Some(on) = row_mark {
             let mut row = MenuItem::new(craft::keymap::mnemonic::literal(&label)).no_icon(true).check(on);
             size.x = size.x.max(row.measure_in(ui, Proposal::Ideal).x + key);
         }
         let row = menu.then(|| {
             let mut row = MenuItem::new(craft::keymap::mnemonic::literal(&label)).no_icon(true);
-            if let Some(on) = mark {
+            if let Some(on) = row_mark {
                 row = row.check(on);
             }
             if mono {
@@ -372,15 +376,19 @@ impl Widget for Action {
             let keyed = focused && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
             let output = row.show_at(ui, rect);
             let mut response = output.response;
-            if in_picker
-                && self.check.is_none()
-                && let Some(selected) = self.selected
-            {
-                ui.ctx().accesskit_node_builder(response.id, |node| {
-                    node.set_role(egui::accesskit::Role::ListBoxOption);
-                    node.clear_toggled();
-                    node.set_selected(selected);
-                });
+            if in_picker && self.check.is_none() {
+                if let Some(selected) = self.selected {
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        node.set_role(egui::accesskit::Role::ListBoxOption);
+                        node.clear_toggled();
+                        node.set_selected(selected);
+                    });
+                } else {
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        node.set_role(egui::accesskit::Role::MenuItem);
+                        node.clear_toggled();
+                    });
+                }
             }
             if let Some(key) = self.key
                 && !key.text().is_empty()
