@@ -687,7 +687,11 @@ impl PublishProfile {
         if !matches!(self.audio.bits, 16 | 24 | 32) {
             self.audio.bits = 16;
         }
+        self.png.frame = self.png.frame.min(crate::MAX_FRAME);
+        self.svg.frame = self.svg.frame.min(crate::MAX_FRAME);
         for r in [&mut self.gif.range, &mut self.apng.range, &mut self.webp.range, &mut self.video.range, &mut self.lottie.range, &mut self.sprite_sheet.range, &mut self.png_sequence.range, &mut self.audio.range] {
+            r.from = r.from.map(|f| f.min(crate::MAX_FRAME));
+            r.to = r.to.map(|f| f.min(crate::MAX_FRAME));
             if let (Some(a), Some(b)) = (r.from, r.to)
                 && b < a
             {
@@ -766,6 +770,22 @@ mod tests {
         assert_eq!(p.webp.plays, MAX_PLAYS);
         assert_eq!(p.html.title.chars().count(), MAX_TITLE_CHARS);
         assert_eq!(p.lottie.range, FrameRange { from: Some(2), to: Some(9) });
+    }
+
+    #[test]
+    fn sanitize_limits_corrupt_u32_max_frames() {
+        let mut p = PublishProfile::default();
+        p.png.frame = u32::MAX;
+        p.svg.frame = u32::MAX;
+        p.gif.range = FrameRange { from: Some(u32::MAX), to: Some(u32::MAX) };
+        p.video.range = FrameRange { from: Some(u32::MAX), to: Some(5) };
+        p.audio.range = FrameRange { from: None, to: Some(u32::MAX) };
+        p.sanitize();
+        assert_eq!(p.png.frame, crate::MAX_FRAME);
+        assert_eq!(p.svg.frame, crate::MAX_FRAME);
+        assert_eq!(p.gif.range, FrameRange { from: Some(crate::MAX_FRAME), to: Some(crate::MAX_FRAME) });
+        assert_eq!(p.video.range, FrameRange { from: Some(5), to: Some(crate::MAX_FRAME) });
+        assert_eq!(p.audio.range, FrameRange { from: None, to: Some(crate::MAX_FRAME) });
     }
 
     #[test]
