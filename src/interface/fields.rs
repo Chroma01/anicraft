@@ -301,10 +301,12 @@ impl<N: Numeric> Widget for Number<'_, N> {
             prefix_resp = Some(resp);
             rect.min.x = label.max.x;
         }
+        let step = self.speed.max(10_f64.powf(-(digits as f64)));
+        let range = self.range;
         let mut field = NumberField::named(self.name, Bind::bound(&mut shown))
             .id(id)
             .fit(NumberFit::Value)
-            .step(self.speed.max(10_f64.powf(-(digits as f64))))
+            .step(step)
             .scrub_step(self.speed)
             .max_decimals(digits)
             .submits()
@@ -313,7 +315,7 @@ impl<N: Numeric> Widget for Number<'_, N> {
         if focus_from_prefix {
             field = field.request_focus(craft::ui::runtime::focus::FocusRequest::Take);
         }
-        if let Some(range) = self.range {
+        if let Some(range) = range.clone() {
             field = field.range(range);
         }
         if minimum > 0 && (self.fixed || format!("{old:.minimum$}").parse::<f64>() == Ok(old)) {
@@ -327,6 +329,28 @@ impl<N: Numeric> Widget for Number<'_, N> {
         }
         let edit = field.show_at(ui, rect).edit;
         let mut r = edit.response;
+        let scrub_key = id.with("field_scrub_start");
+        let focused = craft::ui::runtime::focus::is_focused(ui.ctx(), id);
+        if r.drag_started() && !focused {
+            ui.data_mut(|d| d.insert_temp(scrub_key, old));
+        }
+        if let Some(start) = ui.data(|d| d.get_temp::<f64>(scrub_key)) {
+            let scrub_decimals = digits.min(12).max(craft::behavior::decimals_for_step(step));
+            let factor = 10_f64.powi(scrub_decimals as i32);
+            let mut rounded_start = (start * factor).round() / factor;
+            if let Some(range) = &range {
+                let (lo, hi) = (range.start().min(*range.end()), range.start().max(*range.end()));
+                if (lo..=hi).contains(&start) {
+                    rounded_start = rounded_start.clamp(lo, hi);
+                }
+            }
+            if (shown - rounded_start).abs() <= 1e-9 {
+                shown = start;
+            }
+            if !r.dragged() || focused || edit.events.committed().is_some() || edit.escaped {
+                ui.data_mut(|d| d.remove_temp::<f64>(scrub_key));
+            }
+        }
         if (edit.submitted && !edit.unparsed) || edit.rejected {
             finish_edit(&r);
         }
@@ -737,5 +761,92 @@ mod tests {
             .clear();
         assert_eq!(interact_pos, Some(p1), "interact_pointer_pos reflects post-movement position");
         assert_eq!(captured_origin, Some(p0), "prefix_press_origin keeps the press position");
+    }
+
+    /// Dragging the NumberField itself (not its prefix) inward and back to its drag start returns
+    /// the exact starting decimal value unchanged rather than rounding it to display decimals,
+    /// while explicit typing still writes the typed rounded value.
+    #[test]
+    fn number_field_drag_preserves_exact_decimal_start_when_returned() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 120.));
+        let press =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+
+        // 1. Value 90.4 with 0 decimals and a prefix ("max "): drag on the number box itself.
+        let mut max_val = 90.4_f32;
+        let run_max = |value: &mut f32, events: Vec<egui::Event>| {
+            let mut field_center = egui::Pos2::ZERO;
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let _ = ui.add(Number::new(value).prefix("max ").suffix("°").speed(0.5).range(-360.0..=360.0).max_decimals(0).name("Max limit"));
+            });
+            out.textures_delta.clear();
+            if let Some(tree) = out.platform_output.accesskit_update
+                && let Some(b) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Max limit")).and_then(|(_, n)| n.bounds())
+            {
+                field_center = egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+            }
+            field_center
+        };
+        let mut pt = egui::Pos2::ZERO;
+        for _ in 0..3 {
+            pt = run_max(&mut max_val, vec![]);
+        }
+        run_max(&mut max_val, vec![egui::Event::PointerMoved(pt)]);
+        run_max(&mut max_val, vec![press(pt, true)]);
+        run_max(&mut max_val, vec![egui::Event::PointerMoved(pt - egui::vec2(20.0, 0.0))]);
+        run_max(&mut max_val, vec![egui::Event::PointerMoved(pt - egui::vec2(40.0, 0.0))]);
+        assert!(max_val < 80.0, "dragging the number inward moved max_val (got {max_val})");
+        run_max(&mut max_val, vec![egui::Event::PointerMoved(pt)]);
+        assert!((max_val - 90.4).abs() < 1e-4, "dragging number back to start restored exact 90.4 (got {max_val})");
+        run_max(&mut max_val, vec![press(pt, false)]);
+        run_max(&mut max_val, vec![]);
+        assert!((max_val - 90.4).abs() < 1e-4, "releasing at start kept exact 90.4 (got {max_val})");
+
+        // 2. Value 23.4567 with 1 decimal and no prefix (like Bone angle): drag inward and back.
+        let mut angle = 23.4567_f32;
+        let run_angle = |value: &mut f32, events: Vec<egui::Event>| {
+            let mut field_center = egui::Pos2::ZERO;
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let _ = ui.add(Number::new(value).suffix("°").speed(0.5).max_decimals(1).name("Bone angle"));
+            });
+            out.textures_delta.clear();
+            if let Some(tree) = out.platform_output.accesskit_update
+                && let Some(b) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Bone angle")).and_then(|(_, n)| n.bounds())
+            {
+                field_center = egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+            }
+            field_center
+        };
+        let mut apt = egui::Pos2::ZERO;
+        for _ in 0..3 {
+            apt = run_angle(&mut angle, vec![]);
+        }
+        run_angle(&mut angle, vec![egui::Event::PointerMoved(apt)]);
+        run_angle(&mut angle, vec![press(apt, true)]);
+        run_angle(&mut angle, vec![egui::Event::PointerMoved(apt - egui::vec2(20.0, 0.0))]);
+        run_angle(&mut angle, vec![egui::Event::PointerMoved(apt - egui::vec2(40.0, 0.0))]);
+        assert!(angle < 15.0, "dragging angle inward moved value (got {angle})");
+        run_angle(&mut angle, vec![egui::Event::PointerMoved(apt)]);
+        assert!((angle - 23.4567).abs() < 1e-4, "dragging angle back to start restored exact 23.4567 (got {angle})");
+        run_angle(&mut angle, vec![press(apt, false)]);
+        run_angle(&mut angle, vec![]);
+        assert!((angle - 23.4567).abs() < 1e-4, "releasing angle at start kept exact 23.4567 (got {angle})");
+
+        // 3. Clicking and explicitly typing "23.5" still writes 23.5 (typing is not overridden).
+        run_angle(&mut angle, vec![egui::Event::PointerMoved(apt), press(apt, true)]);
+        run_angle(&mut angle, vec![press(apt, false)]);
+        run_angle(&mut angle, vec![egui::Event::Text("23.5".into())]);
+        run_angle(
+            &mut angle,
+            vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        run_angle(&mut angle, vec![]);
+        assert!((angle - 23.5).abs() < 1e-4, "typing 23.5 committed 23.5 (got {angle})");
     }
 }
