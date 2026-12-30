@@ -610,7 +610,7 @@ pub(crate) fn hex(c: [u8; 3]) -> String {
 
 /// Runs a command from a continuously-edited widget, coalescing into one undo step.
 pub(crate) fn live(app: &mut App, label: &str, id: &str, p: Value) {
-    let owner = crate::app::LiveGesture { viewport: app.drawing_viewport, widget: None };
+    let owner = crate::app::LiveGesture { viewport: app.drawing_viewport, widget: None, state: None };
     if app.s.in_gesture() && app.live_gesture.is_some_and(|g| g.widget.is_some() || g.viewport != owner.viewport) {
         app.s.end_gesture();
     }
@@ -624,7 +624,7 @@ pub(crate) fn live(app: &mut App, label: &str, id: &str, p: Value) {
 /// them once deselected, as after a move on the stage (ADR 0122, #571).
 /// A refused edit (a scale of zero) moved nothing, so it leaves the selection as it was.
 fn live_move(app: &mut App, label: &str, id: &str, p: Value) {
-    let owner = crate::app::LiveGesture { viewport: app.drawing_viewport, widget: None };
+    let owner = crate::app::LiveGesture { viewport: app.drawing_viewport, widget: None, state: None };
     if app.s.in_gesture() && app.live_gesture.is_some_and(|g| g.widget.is_some() || g.viewport != owner.viewport) {
         app.s.end_gesture();
     }
@@ -635,18 +635,29 @@ fn live_move(app: &mut App, label: &str, id: &str, p: Value) {
     }
 }
 
-/// Begins a revertible live gesture owned by `resp`, first committing any open gesture that
-/// belonged to a different control or interaction mode.
-fn begin_field_gesture(app: &mut App, ui: &egui::Ui, resp: &egui::Response, label: &str) {
-    let owner = crate::app::LiveGesture {
-        viewport: ui.ctx().viewport_id(),
-        widget: Some((resp.id, crate::interface::prefix_scrubbed(ui.ctx(), resp.id))),
-    };
-    if app.s.in_gesture() && app.live_gesture != Some(owner) {
-        app.s.end_gesture();
+/// Runs one live update of a revertible field gesture owned by `resp`: reverts to the gesture's
+/// start only when `resp` already owns the open gesture and nothing else has changed the document
+/// since its own last change; otherwise commits any open gesture and starts a fresh one.
+fn with_field_gesture(app: &mut App, ui: &egui::Ui, resp: &egui::Response, label: &str, apply: impl FnOnce(&mut App)) {
+    let viewport = ui.ctx().viewport_id();
+    let widget = (resp.id, crate::interface::prefix_scrubbed(ui.ctx(), resp.id));
+    let snapshot_key = |app: &App| (app.s.state, app.s.revision, app.s.scene, app.s.frame);
+    let owned_unchanged = app.s.in_gesture()
+        && app.live_gesture == Some(crate::app::LiveGesture { viewport, widget: Some(widget), state: Some(snapshot_key(app)) });
+    if owned_unchanged {
+        app.s.revert_gesture();
+    } else {
+        if app.s.in_gesture() {
+            app.s.end_gesture();
+        }
+        app.s.begin_gesture(label);
     }
-    app.s.begin_gesture(label);
-    app.live_gesture = Some(owner);
+    apply(app);
+    app.live_gesture = app.s.in_gesture().then_some(crate::app::LiveGesture {
+        viewport,
+        widget: Some(widget),
+        state: Some(snapshot_key(app)),
+    });
 }
 
 /// A symbol's 9-slice guides (ADR 0055): Animate's "Enable guides for 9-slice scaling" and,
@@ -3192,31 +3203,31 @@ fn warp_props(app: &mut App, ui: &mut egui::Ui, target: Option<anicraft_engine::
 }
 
 fn apply_rotation_limits(app: &mut App, ui: &egui::Ui, resp: &egui::Response, id: anicraft_engine::doc::BoneId, min: f32, max: f32) {
-    begin_field_gesture(app, ui, resp, tr_noop!("Joint Limits"));
-    app.s.revert_gesture();
-    let start = app
-        .s
-        .timeline()
-        .layers
-        .iter()
-        .find_map(|l| l.armature.as_ref().and_then(|a| a.bone(id)).and_then(|b| b.limits));
-    if start.is_none_or(|s| (s.min.to_degrees() - min).abs() > 1e-4 || (s.max.to_degrees() - max).abs() > 1e-4) {
-        app.run("bone.set_limits", json!({"bone": id.0, "min": min, "max": max}));
-    }
+    with_field_gesture(app, ui, resp, tr_noop!("Joint Limits"), |app| {
+        let start = app
+            .s
+            .timeline()
+            .layers
+            .iter()
+            .find_map(|l| l.armature.as_ref().and_then(|a| a.bone(id)).and_then(|b| b.limits));
+        if start.is_none_or(|s| (s.min.to_degrees() - min).abs() > 1e-4 || (s.max.to_degrees() - max).abs() > 1e-4) {
+            app.run("bone.set_limits", json!({"bone": id.0, "min": min, "max": max}));
+        }
+    });
 }
 
 fn apply_translation_limits(app: &mut App, ui: &egui::Ui, resp: &egui::Response, id: anicraft_engine::doc::BoneId, axis: &str, min: f32, max: f32) {
-    begin_field_gesture(app, ui, resp, tr_noop!("Joint Translation"));
-    app.s.revert_gesture();
-    let start = app
-        .s
-        .timeline()
-        .layers
-        .iter()
-        .find_map(|l| l.armature.as_ref().and_then(|a| a.bone(id)).and_then(|b| if axis == "x" { b.slide_x } else { b.slide_y }));
-    if start.is_none_or(|s| (s.min - min).abs() > 1e-4 || (s.max - max).abs() > 1e-4) {
-        app.run("bone.set_translation", json!({"bone": id.0, "axis": axis, "min": min, "max": max}));
-    }
+    with_field_gesture(app, ui, resp, tr_noop!("Joint Translation"), |app| {
+        let start = app
+            .s
+            .timeline()
+            .layers
+            .iter()
+            .find_map(|l| l.armature.as_ref().and_then(|a| a.bone(id)).and_then(|b| if axis == "x" { b.slide_x } else { b.slide_y }));
+        if start.is_none_or(|s| (s.min - min).abs() > 1e-4 || (s.max - max).abs() > 1e-4) {
+            app.run("bone.set_translation", json!({"bone": id.0, "axis": axis, "min": min, "max": max}));
+        }
+    });
 }
 
 fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId) {
@@ -3229,16 +3240,16 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
             .add(crate::interface::Number::new(&mut angle).suffix("°").speed(0.5).max_decimals(1).name(tr!("Bone angle")))
             .on_hover_text(tr!("The joint's turn from where the bone was drawn, measured from the bone it hangs from"));
         if r.changed() {
-            begin_field_gesture(app, ui, &r, tr_noop!("Pose Bone"));
-            app.s.revert_gesture();
-            let start = app.s.timeline().layers.iter().find_map(|l| {
-                let b = l.armature.as_ref()?.bone(id)?;
-                let p = anicraft_engine::doc::armature::pose_at(l, app.s.frame).unwrap_or_default();
-                Some(b.allow(p.angle(id)).to_degrees())
+            with_field_gesture(app, ui, &r, tr_noop!("Pose Bone"), |app| {
+                let start = app.s.timeline().layers.iter().find_map(|l| {
+                    let b = l.armature.as_ref()?.bone(id)?;
+                    let p = anicraft_engine::doc::armature::pose_at(l, app.s.frame).unwrap_or_default();
+                    Some(b.allow(p.angle(id)).to_degrees())
+                });
+                if start.is_none_or(|s| (s - angle).abs() > 1e-4) {
+                    app.run("bone.pose", json!({"bone": id.0, "angle": angle}));
+                }
             });
-            if start.is_none_or(|s| (s - angle).abs() > 1e-4) {
-                app.run("bone.pose", json!({"bone": id.0, "angle": angle}));
-            }
         }
     });
     let mut constrain = bone.limits.is_some();
@@ -3292,17 +3303,17 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
                     .add(crate::interface::Number::new(&mut v).suffix(" px").speed(0.5).range(l.min..=l.max).max_decimals(1).name(if axis == "x" { tr!("Joint slide X") } else { tr!("Joint slide Y") }))
                     .on_hover_text(tr!("How far the joint has slid at the playhead, from where it was drawn"));
                 if r.changed() {
-                    begin_field_gesture(app, ui, &r, tr_noop!("Pose Bone"));
-                    app.s.revert_gesture();
-                    let start = app.s.timeline().layers.iter().find_map(|l| {
-                        let b = l.armature.as_ref()?.bone(id)?;
-                        let p = anicraft_engine::doc::armature::pose_at(l, app.s.frame).unwrap_or_default();
-                        let s = b.allow_slide(p.slide(id));
-                        Some(if axis == "x" { s.x } else { s.y })
+                    with_field_gesture(app, ui, &r, tr_noop!("Pose Bone"), |app| {
+                        let start = app.s.timeline().layers.iter().find_map(|l| {
+                            let b = l.armature.as_ref()?.bone(id)?;
+                            let p = anicraft_engine::doc::armature::pose_at(l, app.s.frame).unwrap_or_default();
+                            let s = b.allow_slide(p.slide(id));
+                            Some(if axis == "x" { s.x } else { s.y })
+                        });
+                        if start.is_none_or(|s| (s - v).abs() > 1e-4) {
+                            app.run("bone.pose", json!({"bone": id.0, if axis == "x" { "slide_x" } else { "slide_y" }: v}));
+                        }
                     });
-                    if start.is_none_or(|s| (s - v).abs() > 1e-4) {
-                        app.run("bone.pose", json!({"bone": id.0, if axis == "x" { "slide_x" } else { "slide_y" }: v}));
-                    }
                 }
             });
             if l != free {
@@ -6067,5 +6078,242 @@ mod tests {
         assert!((lim - 90.4).abs() < 1e-3, "returning to start preserved 90.4° (got {lim})");
         assert!((ang - 90.2).abs() < 1e-3, "returning to start preserved 90.2° pose (got {ang})");
         assert_eq!(app.s.history().undo_len(), undo1, "returning decimal limit drag to start left no undo step");
+    }
+
+    /// If another edit (such as F5 inserting a frame) changes the document while a bone field
+    /// holds an open gesture, the next change or Escape on that bone field must not revert the
+    /// intervening edit.
+    #[test]
+    fn bone_fields_preserve_intervening_edits_on_change_and_escape() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let (mut app, bone_id) = bone_fixture(&ctx);
+        app.run("bone.set_limits", json!({"bone": bone_id.0, "min": -90.0, "max": 90.0}));
+        app.run("bone.set_translation", json!({"bone": bone_id.0, "axis": "x", "enabled": true, "min": -90.0, "max": 90.0}));
+        app.run("bone.pose", json!({"bone": bone_id.0, "angle": 20.0, "slide_x": 15.0}));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 900.0));
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                bone_props(app, ui, bone_id);
+            });
+            out.textures_delta.clear();
+            app.finish_live_gesture(&ctx);
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = draw(&mut app, vec![]);
+        }
+        let field_center = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], name: &str| {
+            let b = nodes.iter().find(|(_, n)| n.label() == Some(name)).and_then(|(_, n)| n.bounds()).unwrap_or_else(|| panic!("missing {name}"));
+            pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+        let field_prefix = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], name: &str| {
+            let b = nodes.iter().find(|(_, n)| n.label() == Some(name)).and_then(|(_, n)| n.bounds()).unwrap_or_else(|| panic!("missing {name}"));
+            pos2(b.x0 as f32 - 8.0, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let esc = || {
+            vec![
+                egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+
+        // 1. Type "7" into Bone angle without Enter, insert a frame (F5), then type "5": the
+        // inserted frame stays in the document.
+        let frames0 = app.s.doc.frame_count();
+        let angle_pt = field_center(&nodes, "Bone angle");
+        draw(&mut app, vec![egui::Event::PointerMoved(angle_pt), press(angle_pt, true)]);
+        draw(&mut app, vec![press(angle_pt, false)]);
+        draw(&mut app, vec![egui::Event::Text("7".into())]);
+        assert!(app.s.in_gesture(), "typing angle left gesture open");
+        app.invoke("timeline.insert_frame");
+        assert_eq!(app.s.doc.frame_count(), frames0 + 1, "F5 inserted a frame");
+        draw(&mut app, vec![egui::Event::Text("5".into())]);
+        assert_eq!(app.s.doc.frame_count(), frames0 + 1, "typing again in Bone angle kept the inserted frame");
+        // Commit focus before drag tests.
+        draw(
+            &mut app,
+            vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        draw(&mut app, vec![]);
+
+        // 2. Drag rotation max limit, insert a frame mid-drag, drag further, then Escape: the
+        // inserted frame stays through both the next movement and Escape.
+        let frames1 = app.s.doc.frame_count();
+        let max_pt = field_prefix(&nodes, "Joint maximum angle");
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt), press(max_pt, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt - vec2(40.0, 0.0))]);
+        assert!(app.s.in_gesture(), "limit drag holds gesture open");
+        app.invoke("timeline.insert_frame");
+        assert_eq!(app.s.doc.frame_count(), frames1 + 1, "F5 inserted a frame during limit drag");
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt - vec2(70.0, 0.0))]);
+        assert_eq!(app.s.doc.frame_count(), frames1 + 1, "continuing limit drag kept the inserted frame");
+        draw(&mut app, esc());
+        draw(&mut app, vec![press(max_pt - vec2(70.0, 0.0), false)]);
+        draw(&mut app, vec![]);
+        assert_eq!(app.s.doc.frame_count(), frames1 + 1, "Escape after mid-drag F5 kept the inserted frame");
+
+        // 3. Drag rotation max limit, insert a frame mid-drag, and press Escape immediately without
+        // moving further: Escape must also keep the inserted frame.
+        let frames2 = app.s.doc.frame_count();
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt), press(max_pt, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt - vec2(40.0, 0.0))]);
+        app.invoke("timeline.insert_frame");
+        assert_eq!(app.s.doc.frame_count(), frames2 + 1);
+        draw(&mut app, esc());
+        draw(&mut app, vec![press(max_pt - vec2(40.0, 0.0), false)]);
+        draw(&mut app, vec![]);
+        assert_eq!(app.s.doc.frame_count(), frames2 + 1, "immediate Escape after mid-drag F5 kept the inserted frame");
+
+        // 4. Drag X translation max limit, insert a frame mid-drag, then drag further: frame stays.
+        let frames3 = app.s.doc.frame_count();
+        let xmax_pt = field_prefix(&nodes, "Joint X translation maximum");
+        draw(&mut app, vec![egui::Event::PointerMoved(xmax_pt), press(xmax_pt, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(xmax_pt - vec2(40.0, 0.0))]);
+        app.invoke("timeline.insert_frame");
+        assert_eq!(app.s.doc.frame_count(), frames3 + 1);
+        draw(&mut app, vec![egui::Event::PointerMoved(xmax_pt - vec2(80.0, 0.0))]);
+        draw(&mut app, vec![press(xmax_pt - vec2(80.0, 0.0), false)]);
+        draw(&mut app, vec![]);
+        assert_eq!(app.s.doc.frame_count(), frames3 + 1, "translation limit drag kept the inserted frame");
+    }
+
+    /// A focused text/number field inside a floating Properties window only keeps a live gesture
+    /// open while that floating OS window has system focus: once focus leaves the floating window,
+    /// main-window commands each record their own undo step, and unowned gestures also close cleanly.
+    #[test]
+    fn unfocused_floating_window_field_does_not_merge_main_window_or_unowned_edits() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        std::thread::spawn(|| {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            ctx.set_embed_viewports(false);
+            let (mut app, bone_id) = bone_fixture(&ctx);
+            app.run("bone.set_limits", json!({"bone": bone_id.0, "min": -90.0, "max": 90.0}));
+            app.run("bone.pose", json!({"bone": bone_id.0, "angle": 20.0}));
+            app.bone_sel = Some(bone_id);
+            app.dock.move_to(crate::dock::Panel::Properties, crate::dock::Target::Float(Some([40.0, 40.0])));
+            app.dock.floating[0].size = [360.0, 820.0];
+
+            let float_screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 820.0));
+            let root_screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+            let float_vp = egui::ViewportId::from_hash_of(("dock_float", app.dock.floating[0].id));
+            let float_focused = Rc::new(Cell::new(true));
+            let next_float_events: Rc<RefCell<Vec<egui::Event>>> = Rc::new(RefCell::new(Vec::new()));
+            let last_float_nodes: Rc<RefCell<Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>>> = Rc::new(RefCell::new(Vec::new()));
+            {
+                let focused_slot = float_focused.clone();
+                let events_slot = next_float_events.clone();
+                let nodes_slot = last_float_nodes.clone();
+                egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+                    let events = std::mem::take(&mut *events_slot.borrow_mut());
+                    let is_focused = focused_slot.get();
+                    let mut raw = egui::RawInput {
+                        viewport_id: viewport.ids.this,
+                        screen_rect: Some(float_screen),
+                        focused: is_focused,
+                        events,
+                        ..Default::default()
+                    };
+                    raw.viewports.insert(
+                        viewport.ids.this,
+                        egui::ViewportInfo {
+                            parent: Some(viewport.ids.parent),
+                            inner_rect: Some(float_screen),
+                            outer_rect: Some(float_screen),
+                            focused: Some(is_focused),
+                            ..Default::default()
+                        },
+                    );
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        (viewport.viewport_ui_cb)(ui);
+                    });
+                    out.textures_delta.clear();
+                    if let Some(tree) = out.platform_output.accesskit_update {
+                        *nodes_slot.borrow_mut() = tree.nodes;
+                    }
+                });
+            }
+
+            let step = |app: &mut App, float_events: Vec<egui::Event>| {
+                *next_float_events.borrow_mut() = float_events;
+                crate::interface::before_input(&ctx, 1.0);
+                let mut root_raw = egui::RawInput { screen_rect: Some(root_screen), ..Default::default() };
+                // Include the live floating viewport in ROOT's viewport map, as eframe does, so
+                // Craft does not prune the floating window's focus and input state between frames.
+                root_raw.viewports.insert(
+                    float_vp,
+                    egui::ViewportInfo {
+                        parent: Some(egui::ViewportId::ROOT),
+                        inner_rect: Some(float_screen),
+                        outer_rect: Some(float_screen),
+                        focused: Some(float_focused.get()),
+                        ..Default::default()
+                    },
+                );
+                let mut out = ctx.run_ui(root_raw, |ui| {
+                    app.frame(ui);
+                });
+                out.textures_delta.clear();
+                last_float_nodes.borrow().clone()
+            };
+
+            let mut nodes = Vec::new();
+            for _ in 0..4 {
+                nodes = step(&mut app, vec![]);
+            }
+            let angle_bounds = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("Bone angle"))
+                .and_then(|(_, n)| n.bounds())
+                .expect("Bone angle in floating Properties");
+            let angle_pt = pos2(((angle_bounds.x0 + angle_bounds.x1) * 0.5) as f32, ((angle_bounds.y0 + angle_bounds.y1) * 0.5) as f32);
+            let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+
+            // Focus Bone angle in the floating window and type "45" without pressing Enter.
+            let read_angle = |app: &App| {
+                let tl = app.s.timeline();
+                let layer = tl.layers.iter().find(|l| l.armature.as_ref().and_then(|a| a.bone(bone_id)).is_some()).unwrap();
+                let pose = anicraft_engine::doc::armature::pose_at(layer, app.s.frame).unwrap_or_default();
+                pose.angle(bone_id).to_degrees()
+            };
+            let undo0 = app.s.history().undo_len();
+            step(&mut app, vec![egui::Event::PointerMoved(angle_pt), press(angle_pt, true)]);
+            step(&mut app, vec![press(angle_pt, false)]);
+            step(&mut app, vec![]);
+            step(&mut app, vec![egui::Event::Text("45".into())]);
+            let typed = read_angle(&app);
+            assert!((typed - 45.0).abs() < 0.1, "typing in floating Properties applied 45° (got {typed})");
+            assert!(app.s.in_gesture(), "focused floating field keeps gesture open while its window has system focus");
+            assert_eq!(app.s.history().undo_len(), undo0, "open gesture has not committed yet");
+
+            // Take system focus away from the floating window (the user clicked the main window).
+            float_focused.set(false);
+            step(&mut app, vec![]);
+            assert!(!app.s.in_gesture(), "losing system focus closed the floating field's gesture");
+            assert_eq!(app.s.history().undo_len(), undo0 + 1, "typed value committed as its own undo step");
+
+            // Run two main-window commands while the floating field still holds its internal egui focus.
+            app.invoke("timeline.insert_frame");
+            step(&mut app, vec![]);
+            app.invoke("timeline.insert_frame");
+            step(&mut app, vec![]);
+            assert_eq!(app.s.history().undo_len(), undo0 + 3, "each main-window command got its own undo step");
+
+            // An unowned gesture (as Actions typing opens, with live_gesture == None) must also
+            // finish rather than stay open because of the unfocused floating window's focused field.
+            app.s.begin_gesture("Unowned edit");
+            app.live_gesture = None;
+            app.invoke("timeline.insert_frame");
+            step(&mut app, vec![]);
+            assert!(!app.s.in_gesture(), "unowned gesture ended when floating window lacked system focus");
+            assert_eq!(app.s.history().undo_len(), undo0 + 4, "unowned gesture committed cleanly");
+        })
+        .join()
+        .expect("unfocused floating window test panicked");
     }
 }

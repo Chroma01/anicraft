@@ -429,6 +429,9 @@ pub(crate) struct LiveGesture {
     pub viewport: egui::ViewportId,
     /// `(widget_id, is_prefix_scrub)` for fields that track their own revertible gesture.
     pub widget: Option<(egui::Id, bool)>,
+    /// The session snapshot key right after a revertible field's own last change, so an
+    /// intervening edit made elsewhere is never rolled back.
+    pub state: Option<(anicraft_engine::StateId, u64, usize, u32)>,
 }
 
 pub struct App {
@@ -5857,7 +5860,10 @@ impl App {
 
     /// Whether the current viewport still holds a pointer drag or focused edit for a live gesture.
     pub(crate) fn gesture_active_in(ctx: &egui::Context) -> bool {
-        ctx.egui_is_using_pointer() || (ctx.memory(|m| m.focused().is_some()) && !crate::interface::number_committed(ctx))
+        let window_focused = ctx.viewport_id() == egui::ViewportId::ROOT
+            || ctx.input(|i| i.focused && i.viewport().focused.unwrap_or(true));
+        ctx.egui_is_using_pointer()
+            || (window_focused && ctx.memory(|m| m.focused().is_some()) && !crate::interface::number_committed(ctx))
     }
 
     fn viewport_gesture_active(&self, ctx: &egui::Context, viewport: egui::ViewportId) -> bool {
