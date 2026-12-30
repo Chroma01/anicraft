@@ -178,12 +178,15 @@ impl<N: Numeric> Widget for Number<'_, N> {
                     shown = state.start;
                     ui.data_mut(|d| d.remove_temp::<PrefixScrub>(state_key));
                 } else if resp.dragged_by(egui::PointerButton::Primary) {
-                    if let Some(pos) = resp.interact_pointer_pos()
+                    let mut first_dx = None;
+                    if !state.moved
+                        && let Some(pos) = resp.interact_pointer_pos()
                         && pos.distance(state.origin) >= 3.0
                     {
                         state.moved = true;
+                        first_dx = Some(f64::from(pos.x - state.origin.x));
                     }
-                    let dx = f64::from(resp.drag_delta().x);
+                    let dx = first_dx.unwrap_or_else(|| f64::from(resp.drag_delta().x));
                     if state.moved && dx != 0.0 {
                         if craft::ui::runtime::focus::is_focused(ui.ctx(), id) {
                             ui.ctx().memory_mut(|m| {
@@ -193,10 +196,11 @@ impl<N: Numeric> Widget for Number<'_, N> {
                             });
                         }
                         let mods = ui.input(|i| i.modifiers);
-                        let scale = if mods.shift {
-                            10.0
-                        } else if mods.alt {
+                        // Alt (fine) wins over Shift (coarse), matching Craft's ValueDrag.
+                        let scale = if mods.alt {
                             0.1
+                        } else if mods.shift {
+                            10.0
                         } else {
                             1.0
                         };
@@ -210,6 +214,16 @@ impl<N: Numeric> Widget for Number<'_, N> {
                         } else {
                             let factor = 10_f64.powi(digits as i32);
                             next = (next * factor).round() / factor;
+                        }
+                        // Re-clamp after rounding so a fractional bound (e.g. 10.6 with 0 decimals)
+                        // cannot round past the limit.
+                        if let Some(range) = &self.range {
+                            next = if N::INTEGRAL {
+                                let (lo, hi) = (range.start().ceil(), range.end().floor());
+                                if lo <= hi { next.clamp(lo, hi) } else { next.clamp(*range.start(), *range.end()) }
+                            } else {
+                                next.clamp(*range.start(), *range.end())
+                            };
                         }
                         shown = next;
                     }
@@ -522,5 +536,56 @@ mod tests {
         );
         run(&mut value, vec![press(end_pt, false)]);
         assert!((value - after_drag).abs() < 0.01, "Escape during prefix drag restored {after_drag} (got {value})");
+    }
+
+    /// Prefix drag gives Alt precedence over Shift, preserves the initial distance from the press
+    /// origin on slow drags, and clamps again after rounding to fractional bounds.
+    #[test]
+    fn number_prefix_drag_alt_precedence_origin_travel_and_post_round_clamp() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 120.));
+        let press = |pos, pressed, modifiers| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+        // 1. Slow drag crossing the 3 pt threshold counts total travel from the press origin (not losing first points).
+        let mut value = 0.0_f32;
+        let run = |value: &mut f32, range: RangeInclusive<f32>, decimals: usize, mut events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            let mut whole_rect = egui::Rect::NOTHING;
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                whole_rect = ui.add(Number::new(value).prefix("min ").speed(1.0).range(range.clone()).max_decimals(decimals).name("Limit")).rect;
+            });
+            out.textures_delta.clear();
+            whole_rect
+        };
+        let rect = run(&mut value, -100.0..=500.0, 1, vec![], egui::Modifiers::NONE);
+        let origin = egui::pos2(rect.left() + 6.0, rect.center().y);
+        run(
+            &mut value,
+            -100.0..=500.0,
+            1,
+            vec![egui::Event::PointerMoved(origin), press(origin, true, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        // Move 2 pt (below threshold), then +2 pt (crosses 3 pt with total travel = 4 pt).
+        run(&mut value, -100.0..=500.0, 1, vec![egui::Event::PointerMoved(origin + egui::vec2(2.0, 0.0))], egui::Modifiers::NONE);
+        assert!((value - 0.0).abs() < 1e-4, "below 3 pt threshold does not scrub yet");
+        run(&mut value, -100.0..=500.0, 1, vec![egui::Event::PointerMoved(origin + egui::vec2(4.0, 0.0))], egui::Modifiers::NONE);
+        assert!((value - 4.0).abs() < 0.01, "first scrub uses total travel from press origin (got {value})");
+        run(&mut value, -100.0..=500.0, 1, vec![press(origin + egui::vec2(4.0, 0.0), false, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        // 2. Shift + Alt slows down (Alt wins, ×0.1), matching Craft's NumberField.
+        let both = egui::Modifiers { alt: true, shift: true, ..egui::Modifiers::NONE };
+        value = 10.0;
+        run(&mut value, -100.0..=500.0, 1, vec![egui::Event::PointerMoved(origin), press(origin, true, both)], both);
+        run(&mut value, -100.0..=500.0, 1, vec![egui::Event::PointerMoved(origin + egui::vec2(10.0, 0.0))], both);
+        assert!((value - 11.0).abs() < 0.01, "Shift+Alt scales by 0.1 (10 + 10*0.1 = 11, got {value})");
+        run(&mut value, -100.0..=500.0, 1, vec![press(origin + egui::vec2(10.0, 0.0), false, both)], both);
+        // 3. Fractional upper bound 10.6 with max_decimals(0) does not round up to 11.
+        value = 0.0;
+        run(&mut value, -100.0..=10.6, 0, vec![egui::Event::PointerMoved(origin), press(origin, true, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        run(&mut value, -100.0..=10.6, 0, vec![egui::Event::PointerMoved(origin + egui::vec2(50.0, 0.0))], egui::Modifiers::NONE);
+        assert!(value <= 10.6 + 1e-5, "rounded value stayed clamped to 10.6 (got {value})");
+        run(&mut value, -100.0..=10.6, 0, vec![press(origin + egui::vec2(50.0, 0.0), false, egui::Modifiers::NONE)], egui::Modifiers::NONE);
     }
 }
