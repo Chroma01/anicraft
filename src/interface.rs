@@ -86,11 +86,10 @@ pub fn palette(ctx: &Context, t: Tokens) {
     root.values.set(craft::ui::buttons::PushButtonLook::Filled);
     root.values.set(craft::ui::buttons::TextToggleLook::new(craft::ui::buttons::ActiveLook::Pressed).flat());
     root.values.set(craft::ui::choice::ChoiceLook::Well);
-    // Production's egui menus light the row under the pointer with the hover fill and keep its ink; Craft's default
-    // command highlight is the accent, which lit the lead row of every restored Craft menu (C2, D3, H2 captures).
+    // Menus light the row under the pointer with the hover fill and keep its ink, rather than Craft's default accent
+    // highlight.
     root.values.set(craft::ui::list::CommandHighlight::Hover);
-    // Production's value lists (Swap…, the zoom presets) light the current entry with the selection fill and draw no
-    // marks; Craft's default value menu draws a radio circle on every row (D3 captures).
+    // Value lists (Swap…, the zoom presets) light the current entry with the selection fill and draw no radio circles.
     root.values.set(craft::ui::menu::ValueMark::Fill);
     if let Some(theme) = library_theme(t) {
         root = root.library_theme(Arc::new(theme));

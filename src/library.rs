@@ -1192,8 +1192,7 @@ mod tests {
     }
 
     /// The inline rename is a Craft field over the row's name and inside the row: F2 opens it holding the keyboard;
-    /// Enter keeps the typed name in one undo step, Escape drops it, and a click elsewhere keeps it, as production's egui
-    /// field did (A library.rs:572: "Enter or clicking away keeps it, Esc doesn't").
+    /// Enter keeps the typed name in one undo step, Escape drops it, and a click elsewhere keeps it.
     #[test]
     fn the_inline_rename_keeps_on_enter_and_click_away_and_drops_on_escape() {
         let (ctx, mut app) = app();

@@ -144,6 +144,13 @@ struct PrefixScrub {
     moved: bool,
 }
 
+/// Scrub state while the pointer drags on a [`Number`] field body.
+#[derive(Clone, Copy, Default)]
+struct FieldScrub {
+    start: f64,
+    origin_x: f32,
+}
+
 impl<N: Numeric> Widget for Number<'_, N> {
     fn ui(self, ui: &mut Ui) -> Response {
         // Array preview history observes egui's drag id and text focus on each
@@ -176,6 +183,7 @@ impl<N: Numeric> Widget for Number<'_, N> {
         let mut prefix_resp = None;
         let mut focus_from_prefix = false;
         let mut prefix_committed = false;
+        let mut prefix_escaped = false;
         if prefix_width > 0. {
             let mut label = rect;
             label.max.x = label.left() + prefix_width;
@@ -264,6 +272,7 @@ impl<N: Numeric> Widget for Number<'_, N> {
                 };
                 if escaped {
                     shown = state.start;
+                    prefix_escaped = true;
                     mark_prefix_scrub(ui.ctx(), id);
                     ui.data_mut(|d| d.remove_temp::<PrefixScrub>(state_key));
                 } else if resp.dragged_by(egui::PointerButton::Primary) {
@@ -332,24 +341,48 @@ impl<N: Numeric> Widget for Number<'_, N> {
         let scrub_key = id.with("field_scrub_start");
         let focused = craft::ui::runtime::focus::is_focused(ui.ctx(), id);
         if r.drag_started() && !focused {
-            ui.data_mut(|d| d.insert_temp(scrub_key, old));
+            let origin = prefix_press_origin(ui, &r, rect.center());
+            ui.data_mut(|d| d.insert_temp(scrub_key, FieldScrub { start: old, origin_x: origin.x }));
         }
-        if let Some(start) = ui.data(|d| d.get_temp::<f64>(scrub_key)) {
-            let scrub_decimals = digits.min(12).max(craft::behavior::decimals_for_step(step));
-            let factor = 10_f64.powi(scrub_decimals as i32);
-            let mut rounded_start = (start * factor).round() / factor;
-            if let Some(range) = &range {
-                let (lo, hi) = (range.start().min(*range.end()), range.start().max(*range.end()));
-                if (lo..=hi).contains(&start) {
-                    rounded_start = rounded_start.clamp(lo, hi);
+        if let Some(scrub) = ui.data(|d| d.get_temp::<FieldScrub>(scrub_key)) {
+            let from_global = ui.ctx().layer_transform_from_global(r.layer_id);
+            let to_local = |p: egui::Pos2| from_global.map_or(p, |t| t * p);
+            let current_pos = r.interact_pointer_pos().or_else(|| {
+                ui.input(|i| {
+                    i.events
+                        .iter()
+                        .rev()
+                        .find_map(|e| match *e {
+                            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. }
+                            | egui::Event::PointerMoved(pos) => Some(pos),
+                            _ => None,
+                        })
+                        .or_else(|| i.pointer.latest_pos())
+                })
+                .map(to_local)
+            });
+            let travel_zero = current_pos.is_some_and(|p| (p.x - scrub.origin_x).abs() <= 1e-3);
+            if travel_zero {
+                let scrub_decimals = digits.min(12).max(craft::behavior::decimals_for_step(step));
+                let factor = 10_f64.powi(scrub_decimals as i32);
+                let mut rounded_start = (scrub.start * factor).round() / factor;
+                if let Some(range) = &range {
+                    let (lo, hi) = (range.start().min(*range.end()), range.start().max(*range.end()));
+                    if (lo..=hi).contains(&scrub.start) {
+                        rounded_start = rounded_start.clamp(lo, hi);
+                    }
+                }
+                if (shown - rounded_start).abs() <= 1e-9 {
+                    shown = scrub.start;
                 }
             }
-            if (shown - rounded_start).abs() <= 1e-9 {
-                shown = start;
-            }
             if !r.dragged() || focused || edit.events.committed().is_some() || edit.escaped {
-                ui.data_mut(|d| d.remove_temp::<f64>(scrub_key));
+                ui.data_mut(|d| d.remove_temp::<FieldScrub>(scrub_key));
             }
+        }
+        if prefix_escaped || edit.escaped {
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.data_mut(|d| d.insert_temp(id.with("escaped"), pass));
         }
         if (edit.submitted && !edit.unparsed) || edit.rejected {
             finish_edit(&r);
@@ -848,5 +881,79 @@ mod tests {
         );
         run_angle(&mut angle, vec![]);
         assert!((angle - 23.5).abs() < 1e-4, "typing 23.5 committed 23.5 (got {angle})");
+    }
+
+    /// A number close to a range limit (such as 99.7 % in 0..=100 with 0 decimals, which rounds
+    /// to 100) still reaches the exact limit when dragged to the right, while returning to zero
+    /// drag travel restores 99.7.
+    #[test]
+    fn number_field_close_to_limit_can_be_dragged_to_limit() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 120.));
+        let press =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+
+        let run = |value: &mut f32, events: Vec<egui::Event>| {
+            let mut field_center = egui::Pos2::ZERO;
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let _ = ui.add(Number::new(value).suffix(" %").speed(0.5).range(0.0..=100.0).max_decimals(0).name("Stop position"));
+            });
+            out.textures_delta.clear();
+            if let Some(tree) = out.platform_output.accesskit_update
+                && let Some(b) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Stop position")).and_then(|(_, n)| n.bounds())
+            {
+                field_center = egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+            }
+            field_center
+        };
+
+        let mut stop = 99.7_f32;
+        let mut pt = egui::Pos2::ZERO;
+        for _ in 0..3 {
+            pt = run(&mut stop, vec![]);
+        }
+        // Drag far to the right: lands on 100 and stays 100 on release.
+        run(&mut stop, vec![egui::Event::PointerMoved(pt)]);
+        run(&mut stop, vec![press(pt, true)]);
+        run(&mut stop, vec![egui::Event::PointerMoved(pt + egui::vec2(20.0, 0.0))]);
+        run(&mut stop, vec![egui::Event::PointerMoved(pt + egui::vec2(80.0, 0.0))]);
+        assert!((stop - 100.0).abs() < 1e-4, "dragging 99.7 far right reached 100 (got {stop})");
+        run(&mut stop, vec![press(pt + egui::vec2(80.0, 0.0), false)]);
+        run(&mut stop, vec![]);
+        assert!((stop - 100.0).abs() < 1e-4, "releasing at right kept 100 (got {stop})");
+
+        // Dragging right then returning to zero travel still restores exact 99.7.
+        stop = 99.7;
+        for _ in 0..2 {
+            pt = run(&mut stop, vec![]);
+        }
+        run(&mut stop, vec![egui::Event::PointerMoved(pt)]);
+        run(&mut stop, vec![press(pt, true)]);
+        run(&mut stop, vec![egui::Event::PointerMoved(pt + egui::vec2(20.0, 0.0))]);
+        run(&mut stop, vec![egui::Event::PointerMoved(pt + egui::vec2(60.0, 0.0))]);
+        assert!((stop - 100.0).abs() < 1e-4, "mid-drag reached 100 (got {stop})");
+        run(&mut stop, vec![egui::Event::PointerMoved(pt)]);
+        assert!((stop - 99.7).abs() < 1e-4, "returning to zero travel restored exact 99.7 (got {stop})");
+        run(&mut stop, vec![press(pt, false)]);
+        run(&mut stop, vec![]);
+        assert!((stop - 99.7).abs() < 1e-4, "releasing at zero travel kept exact 99.7 (got {stop})");
+
+        // Symmetric check at the lower limit: 0.3 dragged far left reaches 0.
+        stop = 0.3;
+        for _ in 0..2 {
+            pt = run(&mut stop, vec![]);
+        }
+        run(&mut stop, vec![egui::Event::PointerMoved(pt)]);
+        run(&mut stop, vec![press(pt, true)]);
+        run(&mut stop, vec![egui::Event::PointerMoved(pt - egui::vec2(20.0, 0.0))]);
+        run(&mut stop, vec![egui::Event::PointerMoved(pt - egui::vec2(80.0, 0.0))]);
+        assert!(stop.abs() < 1e-4, "dragging 0.3 far left reached 0 (got {stop})");
+        run(&mut stop, vec![press(pt - egui::vec2(80.0, 0.0), false)]);
+        run(&mut stop, vec![]);
+        assert!(stop.abs() < 1e-4, "releasing at left kept 0 (got {stop})");
     }
 }

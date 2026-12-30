@@ -214,6 +214,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     });
                 }
                 form_row(ui, FORM_LABEL_DOCK + 40.0, tr!("Frames"), |ui| {
+                    let last = frames.saturating_sub(1);
+                    e.to = e.to.min(last);
+                    e.from = e.from.min(e.to);
                     let (mut a, mut b) = (e.from + 1, e.to + 1);
                     ui.add(crate::interface::Number::new(&mut a).range(1..=frames).name(tr!("First frame")));
                     ui.caption(text(Type::Label, tr!("to")));
@@ -222,7 +225,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     e.to = b.saturating_sub(1).max(e.from);
                     if ui.compact_action(tr!("All")).on_hover_text(tr!("Every frame of the movie")).clicked() {
                         e.from = 0;
-                        e.to = frames - 1;
+                        e.to = last;
                     }
                 });
                 form_row(ui, FORM_LABEL_DOCK + 40.0, tr!("File"), |ui| {
@@ -446,6 +449,62 @@ mod tests {
         assert!(e.error.is_none() && e.running.is_none());
         assert!(app.status.as_ref().is_some_and(|s| s.text.contains("cancelled")));
         assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shrinking_movie_clamps_export_frame_range_before_drawing() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = app(&ctx);
+        let dir = temp("export-clamp");
+        install(&mut app, &dir, "dump.wasm", &exporter(false));
+        assert_eq!(app.s.doc.frame_count(), 48);
+        open(&mut app, EXPORTER);
+        assert_eq!(app.plugin_export.as_ref().map(|e| (e.from, e.to)), Some((0, 47)));
+
+        let draw_nodes = |app: &mut App| {
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                crate::interface::before_input(&ctx, 1.0);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 940.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    show(app, ui.ctx());
+                });
+                out.textures_delta.clear();
+                nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            }
+            nodes
+        };
+        let numeric = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str| {
+            nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label) && n.numeric_value().is_some())
+                .and_then(|(_, n)| n.numeric_value())
+                .unwrap_or_else(|| panic!("missing numeric {label:?}"))
+        };
+
+        // Shorten the 48-frame movie to 10 frames while the export window stays open.
+        app.run("timeline.remove_frame", json!({"frame": 10, "count": 38, "all_layers": true}));
+        assert_eq!(app.s.doc.frame_count(), 10);
+        let nodes = draw_nodes(&mut app);
+        assert_eq!(numeric(&nodes, "First frame"), 1.0);
+        assert_eq!(numeric(&nodes, "Last frame"), 10.0);
+        assert_eq!(app.plugin_export.as_ref().map(|e| (e.from, e.to)), Some((0, 9)));
+
+        // If `from` also exceeds the shortened length, both endpoints clamp while keeping `from <= to`.
+        if let Some(e) = app.plugin_export.as_mut() {
+            e.from = 25;
+            e.to = 40;
+        }
+        let nodes = draw_nodes(&mut app);
+        assert_eq!(numeric(&nodes, "First frame"), 10.0);
+        assert_eq!(numeric(&nodes, "Last frame"), 10.0);
+        assert_eq!(app.plugin_export.as_ref().map(|e| (e.from, e.to)), Some((9, 9)));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

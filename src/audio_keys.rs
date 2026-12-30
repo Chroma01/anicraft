@@ -410,8 +410,8 @@ fn draw_graph(ui: &mut egui::Ui, d: &Dialog, g: &Graph) -> Option<u32> {
 /// A drop-down of `(id, name)` choices, told apart from the dialog's others by `widget`; the id
 /// picked.
 fn choice(ui: &mut egui::Ui, widget: &str, name: &str, current: u64, list: &[(u64, String)], tip: &str) -> Option<u64> {
-    // A typed Craft select (restored from the pre-rebase port, fb6a8ab1): its listbox options are the entries, the
-    // field keeps the focus and Escape closes the list without a change.
+    // A typed Craft select: its listbox options are the entries, the field keeps the focus and Escape closes the list
+    // without a change.
     let entries: Vec<_> = list.iter().map(|(id, label)| Entry::new(*id, label.clone())).collect();
     let mut picked = current;
     let (_, rect) = ui.allocate_space(vec2(theme::fit(ui, 220.0), TARGET));

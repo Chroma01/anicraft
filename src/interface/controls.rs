@@ -148,7 +148,7 @@ pub fn radio<V: craft::behavior::Value>(ui: &mut Ui, radio: craft::ui::choice::R
         return response;
     }
     let widgets = &ui.visuals().widgets;
-    let mut edge = if response.hovered() { widgets.hovered.bg_stroke } else { widgets.inactive.bg_stroke };
+    let mut edge = if response.enabled() && response.hovered() { widgets.hovered.bg_stroke } else { widgets.inactive.bg_stroke };
     // A radio disabled through Craft's prop draws in an enabled ui, which egui would have faded for it.
     if !response.enabled() && ui.is_enabled() {
         edge.color = edge.color.gamma_multiply(ui.visuals().disabled_alpha());
@@ -453,7 +453,7 @@ fn frame_edge(ui: &Ui, response: &Response, rect: egui::Rect, selected: Option<b
         return;
     }
     let widgets = &ui.visuals().widgets;
-    let hovered = response.hovered() || response.highlighted();
+    let hovered = response.enabled() && (response.hovered() || response.highlighted());
     if selected == Some(false) && !hovered {
         return;
     }
@@ -524,11 +524,10 @@ fn with_secondary_click(ui: &Ui, mut response: Response) -> Response {
     response
 }
 
-/// Where a press menu hangs from its opener, as production's egui menus hang: from the opener's start edge when the
-/// menu fits there, else from its end edge (egui's `Popup::menu` tries BOTTOM_START, then BOTTOM_END). A Craft `Menu`
-/// keeps the start edge and slides inside the window instead, so a menu opened near the window's right edge sat
-/// against that edge, off its opener (Library options, Swap…; differences.md menu-placement). The menu's width is the
-/// one it showed at in the last pass ([`hung`]).
+/// Where a press menu hangs from its opener: from the opener's start edge when the menu fits there,
+/// else from its end edge. A Craft `Menu` keeps the start edge and slides inside the window instead,
+/// so a menu opened near the window's right edge would sit against that edge, off its opener
+/// (Library options, Swap…). The menu's width is the one it showed at in the last pass ([`hung`]).
 pub fn hang<'a>(menu: craft::ui::menu::Menu<'a>, ui: &Ui, opener: &Response) -> craft::ui::menu::Menu<'a> {
     if hangs_from_end(ui, opener, ui.data(|d| d.get_temp::<f32>(hang_key(opener)))) { menu.align(craft::behavior::overlay::Align::End) } else { menu }
 }
@@ -1368,9 +1367,9 @@ mod tests {
 
     /// Every kind of row AniCraft puts in a menu shows its whole label when it is the widest row of a real egui menu
     /// popup (menu style, 2 pt button padding): a plain row, a row with a shortcut, a checked and an unchecked check
-    /// row, a chosen and an unchosen choice row, and a submenu opener. 763dcf63 fixed the allocation for Action's plain
-    /// rows and d2ac2adf for submenu() (the Filter presets popup elided "Built-in Pr…"); this checks the class for
-    /// every sibling that hands Craft a MenuItem rect, reading the label galleys Craft paints.
+    /// row, a chosen and an unchosen choice row, and a submenu opener. Both plain rows and submenus allocate room for
+    /// Craft's menu row inset so labels like "Built-in Presets" are not elided; this checks the class for every
+    /// sibling that hands Craft a MenuItem rect, reading the label galleys Craft paints.
     #[test]
     fn every_menu_row_kind_shows_its_whole_label_as_the_widest_row_of_its_popup() {
         type Row = fn(&mut Ui, &str);
@@ -1480,8 +1479,8 @@ mod tests {
         assert!(starts.iter().all(|(_, x)| (x - first).abs() < 0.5), "choice labels start at one x: {starts:?}");
     }
 
-    /// Restored from the pre-rebase port (bf1669fc, lost in the rebase onto 411aee74): every option of a choice menu
-    /// is a check item that reports its state, chosen or not, and the captions do not move with the selection.
+    /// Every option of a choice menu is a check item that reports its state, chosen or not, and the
+    /// captions do not move with the selection.
     #[test]
     fn choice_menu_reserves_the_mark_for_unselected_options_too() {
         use egui::accesskit::{Role, Toggled};
@@ -1734,15 +1733,15 @@ mod tests {
         let pitch = |c: &[f32]| (c[1] - c[0], c[2] - c[1]);
         // Production: the note under the label text (toggle_indent), one pitch per option.
         assert!((production_note - production_label).abs() < 0.5, "production note {production_note} label {production_label}");
-        // D/B's bare group, the layout the look pick showed: 2 pt less per gap (two gaps an option), the note left of the label.
+        // A bare Craft RadioGroup uses 2 pt less per gap (two gaps an option) and puts the note left of the label.
         let (p, b) = (pitch(&production), pitch(&bare));
         assert!((p.0 - b.0 - 4.0).abs() < 0.5 && (p.1 - b.1 - 4.0).abs() < 0.5, "bare pitch {b:?} vs production {p:?}");
         assert!(bare_note < bare_label - 7.5, "bare note {bare_note} label {bare_label}");
-        // The adapter: production's pitch, and the note where production's note starts (so it wraps as production's).
+        // The adapter: reference pitch, and the note where the reference note starts so it wraps the same way.
         let a = pitch(&adapter);
         assert!((a.0 - p.0).abs() < 0.5 && (a.1 - p.1).abs() < 0.5, "adapter pitch {a:?} vs production {p:?}");
         assert!((adapter_note - production_note).abs() < 0.5, "adapter note {adapter_note} production note {production_note}");
-        // Craft's label after its mark (differences.md radio-geometry: 8 pt where production's egui radio left 4), so the
+        // Craft leaves 8 pt between its radio mark and label (where egui's radio leaves 4 pt), so the
         // Craft label stands 4 pt right of its note; the test fails if Craft's measure changes.
         const MARK_LABEL_GAP: f32 = 8.;
         assert!(
@@ -1846,7 +1845,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::interface::install(&ctx);
         crate::theme::apply(&ctx);
-        // 0: production's egui radios; 1: D/B's Craft Stack; 2: the Stack with Gap::Stack. The options' vertical centres.
+        // 0: reference egui radios; 1: bare Craft Stack; 2: the Stack with Gap::Stack. The options' vertical centres.
         let run = |layout: u8| {
             let mut pick = 0u8;
             let mut rects: Vec<egui::Rect> = Vec::new();
@@ -1889,7 +1888,7 @@ mod tests {
         let bare = run(1);
         assert!(
             (production.0 - bare.0 - 2.0).abs() < 0.5 && (production.1 - bare.1 - 2.0).abs() < 0.5,
-            "D/B stack {bare:?} vs production {production:?}"
+            "bare stack {bare:?} vs reference {production:?}"
         );
         let stack = run(2);
         assert!((stack.0 - production.0).abs() < 0.5 && (stack.1 - production.1).abs() < 0.5, "Gap::Stack {stack:?} vs production {production:?}");
@@ -2695,5 +2694,51 @@ mod tests {
         let (_, _, _, _, menu_a, menu_b) = run(vec![]);
         assert!(clicked_a && !clicked_b, "in-row secondary click hits Step 1 only");
         assert!(menu_a && !menu_b, "in-row secondary click opened Step 1's context menu");
+    }
+
+    /// Hovering a disabled toggle or disabled radio must not draw the active hovered border stroke.
+    #[test]
+    fn disabled_controls_do_not_paint_hover_border_when_hovered() {
+        use craft::ui::choice::{Radio, RadioGroup};
+        use craft::ui::contract::{Bind, Props as _, ShowContainer as _};
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 180.));
+        let mut pick = 0u8;
+        let mut run = |hover_at: Option<egui::Pos2>| {
+            let mut toggle_rect = egui::Rect::NOTHING;
+            let mut radio_rect = egui::Rect::NOTHING;
+            let events = hover_at.into_iter().map(egui::Event::PointerMoved).collect();
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                // Use a distinct bright hover stroke so any hovered border stands out in painted shapes.
+                ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::new(2.0, egui::Color32::from_rgb(0x11, 0xee, 0x22));
+                ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x44, 0x55, 0x66));
+                toggle_rect = ui.add_enabled(false, Action::choice(false, "Disabled choice")).rect;
+                RadioGroup::new("Pick", Bind::bound(&mut pick)).show(ui, |ui, _| {
+                    let _ = radio(ui, Radio::new(0u8).label("Enabled"));
+                    radio_rect = radio(ui, Radio::new(1u8).label("Disabled").enabled(false)).rect;
+                });
+            });
+            out.textures_delta.clear();
+            let hover_color = egui::Color32::from_rgb(0x11, 0xee, 0x22);
+            let mut shapes: Vec<&egui::Shape> = out.shapes.iter().map(|s| &s.shape).collect();
+            let mut saw_hover_stroke = false;
+            while let Some(shape) = shapes.pop() {
+                match shape {
+                    egui::Shape::Vec(inner) => shapes.extend(inner.iter()),
+                    egui::Shape::Rect(r) if r.stroke.color == hover_color => saw_hover_stroke = true,
+                    _ => {}
+                }
+            }
+            (toggle_rect, radio_rect, saw_hover_stroke)
+        };
+        let (toggle_rect, radio_rect, saw_idle) = run(None);
+        assert!(!saw_idle);
+        let (_, _, saw_toggle) = run(Some(toggle_rect.center()));
+        assert!(!saw_toggle, "hovering disabled toggle painted no hover stroke");
+        let (_, _, saw_radio) = run(Some(radio_rect.center()));
+        assert!(!saw_radio, "hovering disabled radio painted no hover stroke");
     }
 }

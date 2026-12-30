@@ -25,12 +25,15 @@ pub struct Palette {
     pub selected: usize,
     /// What F1 opens the guide at: the chosen entry (ADR 0096), as of the last frame.
     pub help: Option<crate::context_help::Subject>,
-    /// The field has taken the keyboard once. Asking again every frame would pull Craft's focus off the
-    /// field's own edit and drop the typed text.
+    /// Whether the field currently holds the keyboard, so focus is requested again only if it is
+    /// lost (asking every frame would pull Craft's focus off the field's own edit and drop typed text).
     pub focused: bool,
     /// This pass's raw input had a plain Return followed by text before its release
     /// ([`return_carries_text`]), set by the app's raw input hook.
     pub typed_return: bool,
+    /// The query input's widget id, so focus loss settled at the end of a pass is seen on the
+    /// very next pass before the field is built.
+    pub field_id: Option<egui::Id>,
 }
 
 /// Whether a plain Return press is followed by text before its release, another
@@ -333,17 +336,22 @@ fn palette(app: &mut App, ctx: &egui::Context) {
     egui::Area::new(egui::Id::unique("palette")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, [0.0, 70.0]).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).fill(T.panel_alt).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
             ui.set_width(560.0);
-            // Production's field, egui's single-line TextEdit in the Heading style, stands 2 pt taller than a control
-            // (30 at 1x in A's look); the commands below it start where production's do.
+            // A single-line field in the Heading style stands 2 pt taller than a standard control, keeping the command
+            // list below it aligned with the heading field height.
             let height = ui.spacing().interact_size.y + 2.0;
+            let focused = p.focused && p.field_id.is_some_and(|id| craft::ui::runtime::focus::is_focused(ctx, id));
             let r = ui.add(
                 crate::interface::Input::new(&mut p.query)
                     .hint_text(tr!("Type a command, tool or setting…"))
                     .heading(height)
                     .name(tr!("Command palette"))
-                    .focus_once(!p.focused),
+                    .focus_once(!focused),
             );
-            p.focused |= crate::interface::holds_focus(&r);
+            p.field_id = Some(r.id);
+            p.focused = crate::interface::holds_focus(&r);
+            if !p.focused || ctx.input(|i| i.pointer.any_pressed()) {
+                ctx.request_repaint();
+            }
             // A paste and Return may arrive in the same pass. Choose from
             // the edited query so Enter targets the visible row.
             if r.changed() {

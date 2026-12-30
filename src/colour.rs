@@ -396,14 +396,22 @@ pub(crate) fn picker(ui: &mut egui::Ui, popup: Id, c: &mut [u8; 4], alpha: bool,
             // Craft's slider draws its own rail and thumb from the theme, at the old 148 px track.
             let mut shown = f64::from(pct);
             let (id, rect) = ui.allocate_space(vec2(148.0, ui.spacing().interact_size.y));
-            // The popup is as dark as Craft's unfilled rail, so the part past the thumb would vanish; A drew its rail in `hover`:
-            // a groove under the slider keeps the whole track visible (the thumb sits 6 px in).
+            // The popup is as dark as Craft's unfilled rail, so the part past the thumb would vanish: a groove in
+            // `T.hover` under the slider keeps the whole track visible (the thumb sits 6 px in).
             ui.painter().rect_filled(Rect::from_center_size(rect.center(), vec2(rect.width() - 12.0, 3.0)), 1.5, T.hover);
             let bar = craft::ui::value_drag::Slider::new(craft::ui::contract::Bind::bound(&mut shown), 0.0..=100.0)
                 .label(name)
                 .id(id)
                 .show_at(ui, rect)
                 .response;
+            if bar.has_focus() {
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        bar.id,
+                        egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() },
+                    );
+                });
+            }
             if bar.changed() {
                 pct = shown as f32;
             }
@@ -552,8 +560,7 @@ fn swatches(ui: &mut egui::Ui, current: [u8; 3]) -> (Option<[u8; 3]>, Option<[u8
     let height = CELL * (ROWS + 1) as f32 + gap + if doc_rows > 0 { gap + CELL * (doc_rows + 1) as f32 } else { 0.0 };
     // The grid's response (its hit area and accessible bounds) is its cells' rect. In a justified popup column
     // `allocate_exact_size` places the cells at their size but gives the response the column's width, so in a picker
-    // popup wider than the grid (its fill-type row, differences.md popup-compact-buttons) the grid's node reached past
-    // its last column (314 pt for a 273 pt grid).
+    // popup wider than the grid (its fill-type row) the grid's node would reach past its last column.
     let column = egui::Layout::top_down(egui::Align::Min);
     let (rect, resp) = ui.with_layout(column, |ui| ui.allocate_exact_size(vec2(width, height), Sense::click())).inner;
     let painter = ui.painter_at(rect.expand(2.0));
@@ -1539,4 +1546,64 @@ mod tests {
         assert_eq!(picking(&ctx), Some(b), "a picker that did not close keeps the stage");
     }
 
+    /// Arrow keys on the focused Alpha slider inside the colour picker popup step the alpha value
+    /// instead of moving popup focus away from the slider.
+    #[test]
+    fn alpha_slider_keeps_arrow_keys_inside_colour_picker_popup() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let mut colour = [100u8, 120, 140, 128];
+        let run = |colour: &mut [u8; 4], events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let _ = button_alpha(ui, colour).named("Colour");
+            });
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.expect("a11y tree")
+        };
+        let tree = run(&mut colour, vec![]);
+        let btn = centre_of(&tree, "Colour");
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run(&mut colour, vec![egui::Event::PointerMoved(btn), press(btn, true)]);
+        let _ = run(&mut colour, vec![press(btn, false)]);
+        let tree = run(&mut colour, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx), "colour picker popup opened");
+
+        // Focus the Alpha slider via AccessKit Focus and press ArrowRight.
+        let (slider_id, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Slider && n.label() == Some("Alpha"))
+            .expect("Alpha slider in colour picker popup");
+        let focus_req = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: *slider_id,
+            data: None,
+        });
+        let _ = run(&mut colour, vec![focus_req]);
+        let focused_tree = run(&mut colour, vec![]);
+        assert_eq!(focused_tree.focus, *slider_id, "Alpha slider holds focus");
+
+        let before = colour[3];
+        let right = egui::Event::Key {
+            key: Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run(&mut colour, vec![right]);
+        let after_tree = run(&mut colour, vec![]);
+        assert!(colour[3] > before, "ArrowRight increased alpha from {before} to {}", colour[3]);
+        assert_eq!(after_tree.focus, *slider_id, "focus stayed on the Alpha slider");
+    }
 }

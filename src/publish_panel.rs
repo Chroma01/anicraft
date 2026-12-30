@@ -40,7 +40,8 @@ pub struct PublishState {
     pub report: Option<Report>,
     /// `(active_tab_id, format, movie_frame_count)` last shown in Publish Settings, and whether an
     /// out-of-range frame or range was already written for that showing (so Undo is not
-    /// immediately re-clamped, while shortening the movie again or switching documents clamps).
+    /// immediately re-clamped and Redo history is never discarded, while shortening the movie again
+    /// or switching documents clamps).
     shown: Option<(u64, PublishFormat, u32)>,
     clamped_shown: bool,
 }
@@ -621,7 +622,7 @@ fn range_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, r: FrameRange) 
         let next_to = r.to.map(|v| v.min(last));
         let to_end = next_to.unwrap_or(last);
         let next_from = r.from.map(|v| v.min(to_end));
-        if (next_from != r.from || next_to != r.to) && !app.publish.clamped_shown {
+        if (next_from != r.from || next_to != r.to) && !app.publish.clamped_shown && !app.s.can_redo() {
             app.publish.clamped_shown = true;
             app.run("publish.settings_set", json!({"format": f.key(), "from": next_from, "to": next_to}));
         }
@@ -640,7 +641,7 @@ fn range_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, r: FrameRange) 
 fn frame_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, frame: u32) {
     let total = app.s.doc.frame_count();
     let clamped = frame.min(total.saturating_sub(1));
-    if clamped != frame && !app.publish.clamped_shown {
+    if clamped != frame && !app.publish.clamped_shown && !app.s.can_redo() {
         app.publish.clamped_shown = true;
         set(app, f, "frame", json!(clamped), false);
     }
@@ -1521,12 +1522,20 @@ mod tests {
         let _ = draw(&mut app);
         assert_eq!(app.s.doc.frame_count(), 60, "second Undo reached the movie edit");
 
-        // 4. Same second-shorten check for range rows (GIF: 60 -> 40 while open).
+        // 4. Same second-shorten check for range rows (GIF: 60 -> 50 -> 40 while open).
+        // Switching to GIF right after Step 3's Undos (while redo steps remain) still clamps the
+        // shown range to 60 without writing a new step that would clear the redo list.
         app.publish.selected = PublishFormat::Gif;
         let nodes = draw(&mut app);
         assert_eq!(numeric(&nodes, "Last frame"), 60.0);
-        assert_eq!(app.s.doc.publish.gif.range, FrameRange { from: Some(0), to: Some(59) });
-        app.run("timeline.remove_frame", json!({"frame": 40, "count": 20, "all_layers": true}));
+        assert!(app.s.can_redo(), "switching to GIF while redo is available preserves redo");
+        assert_eq!(app.s.doc.publish.gif.range, FrameRange { from: Some(0), to: Some(99) });
+        app.run("timeline.remove_frame", json!({"frame": 50, "count": 10, "all_layers": true}));
+        assert_eq!(app.s.doc.frame_count(), 50);
+        let nodes = draw(&mut app);
+        assert_eq!(numeric(&nodes, "Last frame"), 50.0);
+        assert_eq!(app.s.doc.publish.gif.range, FrameRange { from: Some(0), to: Some(49) });
+        app.run("timeline.remove_frame", json!({"frame": 40, "count": 10, "all_layers": true}));
         assert_eq!(app.s.doc.frame_count(), 40);
         let nodes = draw(&mut app);
         assert_eq!(numeric(&nodes, "Last frame"), 40.0, "second shorten updated displayed GIF last frame to 40");
@@ -1601,5 +1610,87 @@ mod tests {
         assert_eq!(numeric(&gif, "First frame"), f64::from(total));
         assert_eq!(numeric(&gif, "Last frame"), f64::from(total));
         assert_eq!(app.s.doc.publish.gif.range, FrameRange { from: Some(total - 1), to: Some(total - 1) });
+    }
+
+    /// Keeping Publish Settings open while undoing across a movie-length change and redoing must
+    /// keep limiting the shown values without storing a new clamp step that clears the redo list.
+    #[test]
+    fn publish_settings_clamp_does_not_clear_redo_after_undo_and_redo() {
+        for (format, setup_params, field_label) in [
+            (PublishFormat::Png, json!({"format": "png", "enabled": true, "frame": 99}), "Frame to publish"),
+            (PublishFormat::Gif, json!({"format": "gif", "enabled": true, "from": 0, "to": 99}), "Last frame"),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            crate::interface::install(&ctx);
+            crate::theme::apply(&ctx);
+            let mut app = App::with_context(&ctx, Session::new(sample::demo()), Some(std::path::PathBuf::from("unused.png")));
+            app.run("timeline.goto", json!({"frame": 99}));
+            app.run("timeline.insert_keyframe", json!({}));
+            assert_eq!(app.s.doc.frame_count(), 100);
+            app.run("publish.settings_set", setup_params);
+
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0));
+            let draw = |app: &mut App| {
+                let mut nodes = Vec::new();
+                for _ in 0..3 {
+                    crate::interface::before_input(&ctx, 1.0);
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        show(app, &ui.ctx().clone());
+                    });
+                    out.textures_delta.clear();
+                    nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+                }
+                nodes
+            };
+            let numeric = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str| {
+                nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(label) && n.numeric_value().is_some())
+                    .and_then(|(_, n)| n.numeric_value())
+                    .unwrap_or_else(|| panic!("missing numeric {label:?}"))
+            };
+
+            app.publish.open = true;
+            app.publish.selected = format;
+            let _ = draw(&mut app);
+
+            // Shorten to 60 frames and make two more edits while Publish Settings stays open.
+            let base_undo_len = app.s.history().undo_len();
+            app.run("timeline.remove_frame", json!({"frame": 60, "count": 40}));
+            assert_eq!(app.s.doc.frame_count(), 60);
+            app.run("draw.rect", json!({"x": 10, "y": 10, "w": 30, "h": 20, "fill": "#ff0000", "stroke": null}));
+            app.run("draw.rect", json!({"x": 60, "y": 10, "w": 30, "h": 20, "fill": "#00ff00", "stroke": null}));
+            let _ = draw(&mut app);
+            let final_undo_len = app.s.history().undo_len();
+            let final_doc = app.s.doc.clone();
+            assert!(final_undo_len >= base_undo_len + 3, "{format:?}: shorten + two edits recorded");
+
+            // Undo everything back to the start of the session, redrawing at each step.
+            let mut undone = 0usize;
+            while app.s.can_undo() {
+                app.run("edit.undo", json!({}));
+                let _ = draw(&mut app);
+                undone += 1;
+            }
+            assert_eq!(undone, final_undo_len, "{format:?}: undid every recorded step");
+
+            // Redo every step one by one, redrawing after each redo: the step that re-shortens
+            // the movie to 60 frames must clamp the shown value to 60 without discarding any redo.
+            let mut saw_shortened_with_redo = false;
+            let mut redone = 0usize;
+            while app.s.can_redo() {
+                app.run("edit.redo", json!({}));
+                let nodes = draw(&mut app);
+                redone += 1;
+                if app.s.doc.frame_count() == 60 && app.s.can_redo() {
+                    saw_shortened_with_redo = true;
+                    assert_eq!(numeric(&nodes, field_label), 60.0, "{format:?}: displayed value stays clamped during redo");
+                }
+            }
+            assert!(saw_shortened_with_redo, "{format:?}: passed through the 60-frame state with redo steps remaining");
+            assert_eq!(redone, undone, "{format:?}: every undone step could still be redone");
+            assert_eq!(app.s.doc, final_doc, "{format:?}: redoing all steps restored the final document");
+        }
     }
 }

@@ -219,8 +219,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                                 .fill(T.accent)
                                 .min_size(egui::vec2(96.0, crate::theme::TARGET + 4.0)),
                         );
-                        if d.focus {
+                        if d.focus && ui.is_visible() && !ui.is_sizing_pass() {
                             convert_btn.request_focus();
+                            crate::interface::focus(&convert_btn);
                             d.focus = false;
                         }
                         if convert_btn.clicked() {
@@ -365,10 +366,14 @@ mod tests {
         assert!(app.modal_open());
         assert_eq!(app.s.doc, before, "opening the dialog does not mutate the document");
 
-        // Drawing the dialog does not mutate the document.
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| window(&mut app, ui.ctx()));
-        out.textures_delta.clear();
-        assert!(app.convert.is_some());
+        // Drawing the dialog does not mutate the document, and once visible it focuses Convert.
+        for _ in 0..3 {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| window(&mut app, ui.ctx()));
+            out.textures_delta.clear();
+        }
+        assert!(app.convert.as_ref().is_some_and(|d| !d.focus), "Convert took focus once visible");
+        assert!(ctx.memory(|m| m.focused()).is_some(), "Convert button holds keyboard focus");
         assert_eq!(app.s.doc, before);
 
         // Pressing Escape cancels without changing the document or adding an undo step.

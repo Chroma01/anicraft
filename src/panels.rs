@@ -637,27 +637,64 @@ fn live_move(app: &mut App, label: &str, id: &str, p: Value) {
 
 /// Runs one live update of a revertible field gesture owned by `resp`: reverts to the gesture's
 /// start only when `resp` already owns the open gesture and nothing else has changed the document
-/// since its own last change; otherwise commits any open gesture and starts a fresh one.
+/// since its own last change; a playhead move alone keeps the gesture open without calling
+/// `revert_gesture()` (so playback is not pulled back), while Escape reverts the whole gesture.
 fn with_field_gesture(app: &mut App, ui: &egui::Ui, resp: &egui::Response, label: &str, apply: impl FnOnce(&mut App)) {
     let viewport = ui.ctx().viewport_id();
     let widget = (resp.id, crate::interface::prefix_scrubbed(ui.ctx(), resp.id));
-    let snapshot_key = |app: &App| (app.s.state, app.s.revision, app.s.scene, app.s.frame);
-    let owned_unchanged = app.s.in_gesture()
-        && app.live_gesture == Some(crate::app::LiveGesture { viewport, widget: Some(widget), state: Some(snapshot_key(app)) });
-    if owned_unchanged {
-        app.s.revert_gesture();
+    let doc_key = |app: &App| (app.s.state, app.s.revision, app.s.scene);
+    let escaped = crate::interface::escaped(resp);
+    let owned = app.s.in_gesture().then_some(app.live_gesture).flatten().filter(|g| {
+        g.viewport == viewport && g.widget == Some(widget) && g.state.is_some_and(|(s, r, sc, _)| (s, r, sc) == doc_key(app))
+    });
+    if let Some(g) = owned {
+        if escaped {
+            let frame = app.s.frame;
+            app.s.revert_gesture();
+            if app.s.frame != frame {
+                app.s.set_frame(frame);
+            }
+            app.s.end_gesture();
+            app.live_gesture = None;
+            return;
+        }
+        let same_frame = g.state.and_then(|(_, _, _, f)| f) == Some(app.s.frame);
+        let gesture_frame = if same_frame {
+            app.s.revert_gesture();
+            Some(app.s.frame)
+        } else {
+            None
+        };
+        apply(app);
+        let (s, r, sc) = doc_key(app);
+        app.live_gesture = app.s.in_gesture().then_some(crate::app::LiveGesture {
+            viewport,
+            widget: Some(widget),
+            state: Some((s, r, sc, gesture_frame)),
+        });
     } else {
         if app.s.in_gesture() {
             app.s.end_gesture();
         }
+        if !resp.changed() {
+            app.live_gesture = None;
+            return;
+        }
         app.s.begin_gesture(label);
+        let gesture_frame = Some(app.s.frame);
+        apply(app);
+        if escaped {
+            app.s.end_gesture();
+            app.live_gesture = None;
+        } else {
+            let (s, r, sc) = doc_key(app);
+            app.live_gesture = app.s.in_gesture().then_some(crate::app::LiveGesture {
+                viewport,
+                widget: Some(widget),
+                state: Some((s, r, sc, gesture_frame)),
+            });
+        }
     }
-    apply(app);
-    app.live_gesture = app.s.in_gesture().then_some(crate::app::LiveGesture {
-        viewport,
-        widget: Some(widget),
-        state: Some(snapshot_key(app)),
-    });
 }
 
 /// A symbol's 9-slice guides (ADR 0055): Animate's "Enable guides for 9-slice scaling" and,
@@ -3239,7 +3276,7 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
         let r = ui
             .add(crate::interface::Number::new(&mut angle).suffix("°").speed(0.5).max_decimals(1).name(tr!("Bone angle")))
             .on_hover_text(tr!("The joint's turn from where the bone was drawn, measured from the bone it hangs from"));
-        if r.changed() {
+        if r.changed() || crate::interface::escaped(&r) {
             with_field_gesture(app, ui, &r, tr_noop!("Pose Bone"), |app| {
                 let start = app.s.timeline().layers.iter().find_map(|l| {
                     let b = l.armature.as_ref()?.bone(id)?;
@@ -3268,10 +3305,10 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
         row(ui, tr!("Limits"), |ui| {
             let a = ui.add(crate::interface::Number::new(&mut min).prefix("min ").suffix("°").speed(0.5).range(-360.0..=max).max_decimals(0).name(tr!("Joint minimum angle")));
             let b = ui.add(crate::interface::Number::new(&mut max).prefix("max ").suffix("°").speed(0.5).range(min..=360.0).max_decimals(0).name(tr!("Joint maximum angle")));
-            if a.changed() {
+            if a.changed() || crate::interface::escaped(&a) {
                 apply_rotation_limits(app, ui, &a, id, min, orig_max);
             }
-            if b.changed() {
+            if b.changed() || crate::interface::escaped(&b) {
                 let cur_min = if a.changed() { min } else { orig_min };
                 apply_rotation_limits(app, ui, &b, id, cur_min, max);
             }
@@ -3302,7 +3339,7 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
                 let r = ui
                     .add(crate::interface::Number::new(&mut v).suffix(" px").speed(0.5).range(l.min..=l.max).max_decimals(1).name(if axis == "x" { tr!("Joint slide X") } else { tr!("Joint slide Y") }))
                     .on_hover_text(tr!("How far the joint has slid at the playhead, from where it was drawn"));
-                if r.changed() {
+                if r.changed() || crate::interface::escaped(&r) {
                     with_field_gesture(app, ui, &r, tr_noop!("Pose Bone"), |app| {
                         let start = app.s.timeline().layers.iter().find_map(|l| {
                             let b = l.armature.as_ref()?.bone(id)?;
@@ -3322,10 +3359,10 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
                     let (mut min, mut max) = (orig_min, orig_max);
                     let a = ui.add(crate::interface::Number::new(&mut min).prefix("min ").suffix(" px").speed(0.5).range(-anicraft_engine::doc::armature::MAX_SLIDE..=max).max_decimals(0).name(if axis == "x" { tr!("Joint X translation minimum") } else { tr!("Joint Y translation minimum") }));
                     let b = ui.add(crate::interface::Number::new(&mut max).prefix("max ").suffix(" px").speed(0.5).range(min..=anicraft_engine::doc::armature::MAX_SLIDE).max_decimals(0).name(if axis == "x" { tr!("Joint X translation maximum") } else { tr!("Joint Y translation maximum") }));
-                    if a.changed() {
+                    if a.changed() || crate::interface::escaped(&a) {
                         apply_translation_limits(app, ui, &a, id, axis, min, orig_max);
                     }
-                    if b.changed() {
+                    if b.changed() || crate::interface::escaped(&b) {
                         let cur_min = if a.changed() { min } else { orig_min };
                         apply_translation_limits(app, ui, &b, id, axis, cur_min, max);
                     }
@@ -4345,7 +4382,7 @@ mod tests {
         }
     }
 
-    /// H2: the Embed field's Add opens a Craft menu; Home, Down and Enter add the lowercase set once, as one undo step.
+    /// The Embed field's Add opens a Craft menu; Home, Down and Enter add the lowercase set once, as one undo step.
     #[test]
     fn embed_add_menu_roves_its_sets_and_adds_one_once() {
         use egui::{Event, Key, Modifiers, PointerButton, Pos2};
@@ -5026,7 +5063,7 @@ mod tests {
         assert!(find(&t, "Blur blur X").is_some(), "unfolded: its values are back");
     }
 
-    /// G3: a right-click on a filter's header (here on its name) opens its actions; Move Up is
+    /// A right-click on a filter's header (here on its name) opens its actions; Move Up is
     /// offered below the first filter only and moves the filter once, as one undo step.
     #[test]
     fn a_right_click_on_a_filter_header_opens_its_actions() {
@@ -6315,5 +6352,138 @@ mod tests {
         })
         .join()
         .expect("unfocused floating window test panicked");
+    }
+
+    /// Moving the playhead while dragging a bone field (as happens during playback) is not an
+    /// intervening edit: the whole drag stays one undo step without pulling the playhead back,
+    /// and Escape reverts the entire gesture.
+    #[test]
+    fn bone_field_drag_across_playhead_moves_stays_one_undo_step_and_escape_reverts_whole_drag() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let (mut app, bone_id) = bone_fixture(&ctx);
+        app.run("timeline.goto", json!({"frame": 10}));
+        app.run("timeline.insert_frame", json!({}));
+        app.s.set_frame(0);
+        app.run("bone.set_limits", json!({"bone": bone_id.0, "min": -90.0, "max": 90.0}));
+        app.run("bone.pose", json!({"bone": bone_id.0, "frame": 0, "angle": 80.0}));
+        let read_at = |app: &App, frame: u32| {
+            let tl = app.s.timeline();
+            let layer = tl.layers.iter().find(|l| l.armature.as_ref().and_then(|a| a.bone(bone_id)).is_some()).unwrap();
+            let bone = layer.armature.as_ref().unwrap().bone(bone_id).unwrap();
+            let pose = anicraft_engine::doc::armature::pose_at(layer, frame).unwrap_or_default();
+            (bone.limits.unwrap().max.to_degrees(), pose.angle(bone_id).to_degrees())
+        };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 900.0));
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                bone_props(app, ui, bone_id);
+            });
+            out.textures_delta.clear();
+            app.finish_live_gesture(&ctx);
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = draw(&mut app, vec![]);
+        }
+        let field_prefix = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], name: &str| {
+            let b = nodes.iter().find(|(_, n)| n.label() == Some(name)).and_then(|(_, n)| n.bounds()).unwrap_or_else(|| panic!("missing {name}"));
+            pos2(b.x0 as f32 - 8.0, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let esc = || {
+            vec![
+                egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+
+        // 1. Drag joint max limit -> advance playhead -> drag further -> release => 1 undo step.
+        let undo0 = app.s.history().undo_len();
+        let max_pt = field_prefix(&nodes, "Joint maximum angle");
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt), press(max_pt, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt - vec2(40.0, 0.0))]);
+        assert!(app.s.in_gesture());
+        app.s.set_frame(3);
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt - vec2(80.0, 0.0))]);
+        assert_eq!(app.s.frame, 3, "dragging after playhead move did not pull playhead back");
+        assert!(app.s.in_gesture(), "gesture stayed open across playhead move");
+        app.s.set_frame(6);
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt - vec2(100.0, 0.0))]);
+        assert_eq!(app.s.frame, 6, "subsequent move kept playhead at frame 6");
+        draw(&mut app, vec![press(max_pt - vec2(100.0, 0.0), false)]);
+        draw(&mut app, vec![]);
+        assert!(!app.s.in_gesture());
+        assert_eq!(app.s.history().undo_len(), undo0 + 1, "whole drag across playback recorded one undo step");
+        assert!(read_at(&app, 0).0 < 50.0);
+        app.run("edit.undo", json!({}));
+        let (lim_undone, ang_undone) = read_at(&app, 0);
+        assert!((lim_undone - 90.0).abs() < 0.1 && (ang_undone - 80.0).abs() < 0.1, "single Undo restored pre-drag limit ({lim_undone}) and pose ({ang_undone})");
+
+        // 2. Drag joint max limit -> advance playhead -> drag further -> Escape => reverts whole drag.
+        app.s.set_frame(0);
+        for _ in 0..2 {
+            nodes = draw(&mut app, vec![]);
+        }
+        let max_pt = field_prefix(&nodes, "Joint maximum angle");
+        let undo1 = app.s.history().undo_len();
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt), press(max_pt, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt - vec2(40.0, 0.0))]);
+        app.s.set_frame(4);
+        draw(&mut app, vec![egui::Event::PointerMoved(max_pt - vec2(100.0, 0.0))]);
+        assert!(read_at(&app, 0).1 < 50.0, "pose was clamped mid-drag");
+        app.s.set_frame(7);
+        draw(&mut app, esc());
+        draw(&mut app, vec![press(max_pt - vec2(100.0, 0.0), false)]);
+        draw(&mut app, vec![]);
+        assert_eq!(app.s.frame, 7, "Escape preserved current playhead position");
+        let (lim_esc, ang_esc) = read_at(&app, 0);
+        assert!((lim_esc - 90.0).abs() < 0.1 && (ang_esc - 80.0).abs() < 0.1, "Escape reverted the whole drag ({lim_esc}, {ang_esc})");
+        assert_eq!(app.s.history().undo_len(), undo1, "Escape after playback moves left zero undo steps");
+
+        // 3. Body drag on Bone angle across playhead moves stays one undo step and Escape reverts all frames.
+        let field_center = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], name: &str| {
+            let b = nodes.iter().find(|(_, n)| n.label() == Some(name)).and_then(|(_, n)| n.bounds()).unwrap_or_else(|| panic!("missing {name}"));
+            pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+        app.s.set_frame(0);
+        for _ in 0..2 {
+            nodes = draw(&mut app, vec![]);
+        }
+        let angle_pt = field_center(&nodes, "Bone angle");
+        let undo2 = app.s.history().undo_len();
+        draw(&mut app, vec![egui::Event::PointerMoved(angle_pt), press(angle_pt, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(angle_pt - vec2(20.0, 0.0))]);
+        draw(&mut app, vec![egui::Event::PointerMoved(angle_pt - vec2(40.0, 0.0))]);
+        app.s.set_frame(4);
+        draw(&mut app, vec![egui::Event::PointerMoved(angle_pt - vec2(70.0, 0.0))]);
+        assert_eq!(app.s.frame, 4, "Bone angle drag kept playhead at frame 4");
+        draw(&mut app, vec![press(angle_pt - vec2(70.0, 0.0), false)]);
+        draw(&mut app, vec![]);
+        assert_eq!(app.s.history().undo_len(), undo2 + 1, "Bone angle drag across playhead moves recorded one undo step");
+        app.run("edit.undo", json!({}));
+        assert!((read_at(&app, 0).1 - 80.0).abs() < 0.1, "single Undo restored Bone angle");
+
+        // Escape on Bone angle drag across playhead moves reverts all poses and leaves 0 undo steps.
+        app.s.set_frame(0);
+        for _ in 0..2 {
+            nodes = draw(&mut app, vec![]);
+        }
+        let angle_pt = field_center(&nodes, "Bone angle");
+        let undo3 = app.s.history().undo_len();
+        draw(&mut app, vec![egui::Event::PointerMoved(angle_pt), press(angle_pt, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(angle_pt - vec2(20.0, 0.0))]);
+        draw(&mut app, vec![egui::Event::PointerMoved(angle_pt - vec2(40.0, 0.0))]);
+        app.s.set_frame(5);
+        draw(&mut app, vec![egui::Event::PointerMoved(angle_pt - vec2(80.0, 0.0))]);
+        draw(&mut app, esc());
+        draw(&mut app, vec![press(angle_pt - vec2(80.0, 0.0), false)]);
+        draw(&mut app, vec![]);
+        assert_eq!(app.s.frame, 5, "Escape on Bone angle preserved playhead at frame 5");
+        assert!((read_at(&app, 0).1 - 80.0).abs() < 0.1, "Escape reverted frame 0 pose");
+        assert!((read_at(&app, 5).1 - 80.0).abs() < 0.1, "Escape reverted frame 5 pose");
+        assert_eq!(app.s.history().undo_len(), undo3, "Escape on Bone angle left zero undo steps");
     }
 }

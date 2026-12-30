@@ -39,11 +39,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 if let Some((k, typed)) = &mut app.manage_workspaces.renaming
                     && *k == key
                 {
-                    let r = ui.add(crate::interface::Input::new(typed).desired_width(200.0).name(&tr!("New name for “{name}”", name = name)));
-                    if app.manage_workspaces.focus {
-                        crate::interface::focus(&r);
-                        app.manage_workspaces.focus = false;
-                    }
+                    let r = ui.add(
+                        crate::interface::Input::new(typed)
+                            .desired_width(200.0)
+                            .name(&tr!("New name for “{name}”", name = name))
+                            .focus_once(app.manage_workspaces.focus),
+                    );
+                    app.manage_workspaces.focus &= !crate::interface::holds_focus(&r);
                     let enter = crate::interface::entered(&r);
                     let typed = typed.clone();
                     if ui.action(tr!("Rename")).clicked() || enter {

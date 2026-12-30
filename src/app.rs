@@ -429,9 +429,10 @@ pub(crate) struct LiveGesture {
     pub viewport: egui::ViewportId,
     /// `(widget_id, is_prefix_scrub)` for fields that track their own revertible gesture.
     pub widget: Option<(egui::Id, bool)>,
-    /// The session snapshot key right after a revertible field's own last change, so an
-    /// intervening edit made elsewhere is never rolled back.
-    pub state: Option<(anicraft_engine::StateId, u64, usize, u32)>,
+    /// `(state, revision, scene)` right after a revertible field's own last change, plus the
+    /// playhead frame when the gesture opened (`None` once the playhead moves during playback, so
+    /// mid-drag updates keep the gesture open without pulling the playhead back).
+    pub state: Option<(anicraft_engine::StateId, u64, usize, Option<u32>)>,
 }
 
 pub struct App {
@@ -6209,7 +6210,7 @@ mod clipboard_key_tests {
         for _ in 0..4 {
             send(&mut app, vec![]);
         }
-        // The release comes a pass later, as in the palette-return-first recipe.
+        // The release arrives on the next pass, after the press carrying text.
         send(&mut app, vec![enter(true), Event::Text("Keyboard Shortcuts".into())]);
         assert!(app.palette.is_none(), "the Return ran the row for the edited query");
         assert!(app.show_shortcuts);
@@ -6241,7 +6242,7 @@ mod clipboard_key_tests {
             nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
         }
         let field = nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Command palette")).and_then(|n| n.bounds()).expect("the palette field");
-        // Production's field (A dialogs.rs:329) laid out in the app's style, which the frames above applied.
+        // Reference single-line Heading TextEdit laid out in the app's style, which the frames above applied.
         let mut query = String::new();
         let mut production = 0.0;
         let mut out = ctx.run_ui(input(Modifiers::NONE, vec![]), |ui| {
@@ -6250,6 +6251,52 @@ mod clipboard_key_tests {
         out.textures_delta.clear();
         assert!(production > ctx.global_style().spacing.interact_size.y, "production's Heading field {production} is taller than a control");
         assert!((field.height() as f32 - production).abs() < 0.5, "palette field {} pt vs production's {production} pt", field.height());
+    }
+
+    #[test]
+    fn command_palette_keeps_taking_typing_after_clicking_hint_line() {
+        use eframe::App as _;
+        let (ctx, mut app) = app();
+        ctx.enable_accesskit();
+        app.palette = Some(crate::dialogs::Palette::default());
+        let pass = |app: &mut App, events: Vec<Event>| {
+            let mut raw = input(Modifiers::NONE, events);
+            app.raw_input_hook(&ctx, &mut raw);
+            let mut out = ctx.run_ui(raw, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let mut nodes = Vec::new();
+        for _ in 0..4 {
+            nodes = pass(&mut app, vec![]);
+        }
+        let hint_bounds = nodes
+            .iter()
+            .find(|(_, n)| {
+                n.value().is_some_and(|v| v.contains("Up/Down choose")) || n.label().is_some_and(|l| l.contains("Up/Down choose"))
+            })
+            .and_then(|(_, n)| n.bounds())
+            .expect("the palette hint line");
+        let hint_pt = egui::pos2(((hint_bounds.x0 + hint_bounds.x1) * 0.5) as f32, ((hint_bounds.y0 + hint_bounds.y1) * 0.5) as f32);
+        let click = |pressed| Event::PointerButton {
+            pos: hint_pt,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        // Click the hint line inside the palette, then type a query.
+        pass(&mut app, vec![Event::PointerMoved(hint_pt), click(true)]);
+        pass(&mut app, vec![click(false)]);
+        pass(&mut app, vec![Event::Text("zoom".into())]);
+        let query = app.palette.as_ref().expect("palette stayed open").query.as_str();
+        assert_eq!(query, "zoom", "typing reached the palette field after clicking the hint line");
+
+        // Click the hint line again with existing text, then type more letters.
+        pass(&mut app, vec![Event::PointerMoved(hint_pt), click(true)]);
+        pass(&mut app, vec![click(false)]);
+        pass(&mut app, vec![Event::Text(" in".into())]);
+        let query = app.palette.as_ref().expect("palette stayed open").query.as_str();
+        assert_eq!(query, "zoom in", "typing appended after clicking the hint line a second time");
     }
 
     #[test]

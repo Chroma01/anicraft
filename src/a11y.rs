@@ -1056,8 +1056,8 @@ mod tests {
         i.events.push(Event::Text("-50".into()));
         frame(&ctx, &mut app, i);
         let t = key(&ctx, &mut app, Key::Enter, Modifiers::NONE).expect("tree after Enter");
-        // The row shows the engine's decomposition (anicraft_geom Affine::decompose: sx = |first column| >= 0), as
-        // production's does: a mirrored width reads as 50 % wide, -100 % high, turned 180°. Tree w showed "50 %".
+        // The row shows the engine's decomposition (anicraft_geom Affine::decompose: sx = |first column| >= 0): a
+        // mirrored width reads as 50 % wide, -100 % high, turned 180°.
         let width = value(&t, "Scale width");
         assert!(width.starts_with("50") && !width.contains("50.0"), "the mirrored width's size, shown whole: {width:?}");
         let height = value(&t, "Scale height");
