@@ -78,8 +78,10 @@ pub fn context_requested(target: &egui::Response) -> bool {
 /// so that a system appearance change cannot mix two palettes within one frame.
 pub fn palette(ctx: &Context, t: Tokens) {
     static SIZES: OnceLock<Arc<AppSizes>> = OnceLock::new();
-    let mut root =
-        RootEnv::new().density(craft::theme::Size::Compact).mode(if t.dark { craft::theme::Mode::Dark } else { craft::theme::Mode::Light });
+    let mut root = RootEnv::new()
+        .density(craft::theme::Size::Compact)
+        .mode(if t.dark { craft::theme::Mode::Dark } else { craft::theme::Mode::Light })
+        .pointer_scoped_field_wheel(true);
     root.sizes = SIZES.get_or_init(|| Arc::new(AppSizes::parse_or_default(include_bytes!("interface/sizes.json")))).clone();
     root.values.set(craft::ui::buttons::PushButtonLook::Filled);
     root.values.set(craft::ui::buttons::TextToggleLook::new(craft::ui::buttons::ActiveLook::Pressed).flat());
@@ -157,7 +159,7 @@ fn library_theme(t: Tokens) -> Option<craft::theme::ThemeDef> {
 }
 
 mod controls;
-pub use controls::{Action, EditorUi, Picker, caption, hang, hung, radio, radio_group};
+pub use controls::{Action, EditorUi, Picker, caption, error_notice, hang, hung, radio, radio_group};
 mod fields;
 pub use fields::{Input, LIVE_EDITS, Number, edit_ended, entered, escaped, number_committed};
 

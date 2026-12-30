@@ -84,6 +84,8 @@ pub(crate) struct Draft {
     focus: bool,
     interval_field: Option<egui::Id>,
     error: Option<String>,
+    error_from_status: bool,
+    bounds_in_status: bool,
     preview: Preview,
 }
 
@@ -146,6 +148,8 @@ pub(crate) fn open(app: &mut App) {
         focus: true,
         interval_field: None,
         error: None,
+        error_from_status: false,
+        bounds_in_status: false,
         preview: Preview::default(),
     });
 }
@@ -533,6 +537,7 @@ fn commit(app: &mut App, ctx: &Context) {
         restore_focus(ctx);
     } else {
         draft.error = app.status.as_ref().filter(|status| status.error).map(|status| status.text.clone());
+        draft.error_from_status = draft.error.is_some();
         if draft.current(app) {
             app.stagger = Some(draft);
         }
@@ -648,17 +653,23 @@ pub(crate) fn controls(app: &mut App, ctx: &Context) {
                     current_limit
                 })
                 .inner;
-            ui.horizontal_wrapped(|ui| {
-                if draft.settings != before {
-                    draft.error = None;
+            if draft.settings != before {
+                draft.error = None;
+                draft.error_from_status = false;
+            }
+            let bounds = (current_limit == 0).then(|| tr!("There is no room to stagger these frames. Select fewer frames or layers."));
+            if bounds.is_none() {
+                draft.bounds_in_status = false;
+            }
+            if let Some(error) = bounds.or(draft.error.as_deref()) {
+                if announce && bounds.is_some() {
+                    app.status_err(error);
+                    draft.bounds_in_status = true;
                 }
-                let bounds = (current_limit == 0).then(|| tr!("There is no room to stagger these frames. Select fewer frames or layers."));
-                if let Some(error) = bounds.or(draft.error.as_deref()) {
-                    ui.caption(text(Type::Caption, error).color(T.error));
-                    if announce && bounds.is_some() {
-                        app.status_err(error);
-                    }
-                } else {
+                let in_status = if bounds.is_some() { draft.bounds_in_status } else { draft.error_from_status };
+                crate::interface::error_notice(ui, error, !in_status);
+            } else {
+                ui.horizontal_wrapped(|ui| {
                     let summary = draft.summary();
                     let mode = if draft.settings.overwrite { tr!("Replace lead-in and destination frames") } else { tr!("Shift later frames right") };
                     ui.caption(text(Type::Caption, &summary));
@@ -666,8 +677,8 @@ pub(crate) fn controls(app: &mut App, ctx: &Context) {
                     if announce || draft.settings != before && draft.settings.interval == before.interval {
                         app.status_ok(summary);
                     }
-                }
-            });
+                });
+            }
         });
 
     crate::a11y::name_title_bar(&shown, title);
@@ -746,6 +757,7 @@ impl Draft {
                 Err(error) => {
                     self.preview.rows.clear();
                     self.error = Some(crate::i18n::t_dyn(&error.to_string()).into_owned());
+                    self.error_from_status = false;
                     return;
                 }
             };

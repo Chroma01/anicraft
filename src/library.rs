@@ -14,7 +14,8 @@ use anicraft_engine::cmds_library::entry_json;
 use anicraft_engine::doc::library::MAX_FOLDER_DEPTH;
 use anicraft_engine::doc::{Document, FolderId, LibraryEntry, LibraryItem, SymbolKind};
 use craft::keymap::mnemonic::literal;
-use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::overlay::Opener;
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::menu::{Menu, MenuItem};
 use egui::{Align2, Key, Modifiers, Pos2, Rect, Role, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
@@ -540,119 +541,131 @@ fn list_ui(app: &mut App, ui: &mut egui::Ui, list: &[Row], unused: &HashSet<Libr
     let previous = app.library_sel;
     let scroll = egui::ScrollArea::vertical().id_salt("lib").max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
         for row in list {
-            let selected = app.library.sel.contains(&row.entry);
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), TARGET), Sense::click_and_drag());
-            let p = ui.painter();
-            if selected || resp.hovered() {
-                p.rect_filled(r, T.rc(), if selected { T.accent_dim } else { T.hover });
-            }
-            if selected {
-                crate::theme::accent_bar(p, Rect::from_min_size(r.left_top(), vec2(3.0, r.height())));
-            }
-            let indent = 6.0 + row.depth as f32 * 14.0;
-            let chevron = Rect::from_center_size(pos2(r.left() + indent + 6.0, r.center().y), vec2(12.0, 12.0));
-            let icon = Rect::from_center_size(pos2(r.left() + indent + 22.0, r.center().y), vec2(14.0, 14.0));
-            match row.entry {
-                LibraryEntry::Folder(_) => {
-                    icons::paint(p, chevron, if row.open { Icon::ChevronDown } else { Icon::ChevronRight }, T.icon);
-                    icons::paint(p, icon.expand(1.0), if row.open { Icon::FolderOpen } else { Icon::Folder }, color(Type::Body));
+            ui.push_id(row.entry, |ui| {
+                let selected = app.library.sel.contains(&row.entry);
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), TARGET), Sense::click_and_drag());
+                let p = ui.painter();
+                if selected || resp.hovered() {
+                    p.rect_filled(r, T.rc(), if selected { T.accent_dim } else { T.hover });
                 }
-                LibraryEntry::Item(LibraryItem::Symbol(id)) => {
-                    let kind_color = match app.s.doc.symbol(id).map(|s| s.kind) {
-                        Some(SymbolKind::Graphic) | None => T.kind_graphic,
-                        Some(SymbolKind::MovieClip) => T.kind_movie_clip,
-                        Some(SymbolKind::Button) => T.kind_button,
-                    };
-                    p.rect_stroke(icon, 2.0, Stroke::new(1.5, kind_color), StrokeKind::Inside);
-                    p.circle_filled(icon.center(), 2.5, kind_color);
+                if selected {
+                    crate::theme::accent_bar(p, Rect::from_min_size(r.left_top(), vec2(3.0, r.height())));
                 }
-                LibraryEntry::Item(LibraryItem::Sound(_)) => icons::paint(p, icon.expand(1.0), Icon::Sound, color(Type::Body)),
-                LibraryEntry::Item(LibraryItem::Bitmap(_)) => icons::paint(p, icon.expand(1.0), Icon::Image, color(Type::Body)),
-                LibraryEntry::Item(LibraryItem::Data(_)) => crate::data_ui::paint_table_icon(p, icon, color(Type::Body)),
-            }
-            let name_rect = Rect::from_min_max(pos2(icon.right() + 8.0, r.top()), pos2(r.right() - 40.0, r.bottom()));
-            let uses_text = row.uses.map(|n| n.to_string()).unwrap_or_default();
-            let is_unused = matches!(row.entry, LibraryEntry::Item(i) if unused.contains(&i));
-            if let Some(n) = row.uses {
-                p.text(r.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, &uses_text, font(Type::Data), if n == 0 { T.text_faint } else { color(Type::Caption) });
-            }
-            // Renaming: a field over the name; Enter or clicking away keeps it, Esc doesn't.
-            let editing = app.library.renaming.as_ref().is_some_and(|(e, _, _)| *e == row.entry);
-            if editing {
-                let mut commit = None;
-                if let Some((e, buf, focus)) = &mut app.library.renaming {
-                    // A Craft field inside the row (not the standard control height, which spilled onto the next row).
-                    let at = name_rect.shrink2(vec2(0.0, 3.0));
-                    let edit = ui.put(at, crate::interface::Input::new(buf).height(at.height()).name(tr!("Library name")).focus_once(*focus));
-                    *focus &= !crate::interface::holds_focus(&edit);
-                    // Craft reports the Escape that ends the edit; the key reaches egui only in the next pass.
-                    let esc = ui.input(|i| i.key_pressed(Key::Escape)) || crate::interface::escaped(&edit);
-                    if crate::interface::edit_ended(&edit) {
-                        commit = Some((*e, buf.clone(), !esc));
+                let indent = 6.0 + row.depth as f32 * 14.0;
+                let chevron = Rect::from_center_size(pos2(r.left() + indent + 6.0, r.center().y), vec2(12.0, 12.0));
+                let icon = Rect::from_center_size(pos2(r.left() + indent + 22.0, r.center().y), vec2(14.0, 14.0));
+                match row.entry {
+                    LibraryEntry::Folder(_) => {
+                        icons::paint(p, chevron, if row.open { Icon::ChevronDown } else { Icon::ChevronRight }, T.icon);
+                        icons::paint(p, icon.expand(1.0), if row.open { Icon::FolderOpen } else { Icon::Folder }, color(Type::Body));
                     }
-                }
-                if let Some((e, name, keep)) = commit {
-                    app.library.renaming = None;
-                    if keep && app.s.doc.entry_name(e) != Some(name.as_str()) {
-                        let mut params = entry_json(e);
-                        params["name"] = json!(name);
-                        app.run("library.rename", params);
+                    LibraryEntry::Item(LibraryItem::Symbol(id)) => {
+                        let kind_color = match app.s.doc.symbol(id).map(|s| s.kind) {
+                            Some(SymbolKind::Graphic) | None => T.kind_graphic,
+                            Some(SymbolKind::MovieClip) => T.kind_movie_clip,
+                            Some(SymbolKind::Button) => T.kind_button,
+                        };
+                        p.rect_stroke(icon, 2.0, Stroke::new(1.5, kind_color), StrokeKind::Inside);
+                        p.circle_filled(icon.center(), 2.5, kind_color);
                     }
+                    LibraryEntry::Item(LibraryItem::Sound(_)) => icons::paint(p, icon.expand(1.0), Icon::Sound, color(Type::Body)),
+                    LibraryEntry::Item(LibraryItem::Bitmap(_)) => icons::paint(p, icon.expand(1.0), Icon::Image, color(Type::Body)),
+                    LibraryEntry::Item(LibraryItem::Data(_)) => crate::data_ui::paint_table_icon(p, icon, color(Type::Body)),
                 }
-            } else {
-                let c = if is_unused { T.text_dim } else { color(Type::Body) };
-                let galley = ui.painter().layout_no_wrap(row.name.clone(), font(Type::Body), c);
-                let clip = ui.painter().with_clip_rect(name_rect.intersect(ui.clip_rect()));
-                clip.galley(pos2(name_rect.left(), r.center().y - galley.size().y / 2.0), galley, c);
-            }
-            let used_note = match row.uses {
-                Some(0) => tr!("not used").to_string(),
-                Some(n) => trn!("used {n} time", "used {n} times", n),
-                None => String::new(),
-            };
-            let name = if used_note.is_empty() { format!("{} · {}", row.name, row.detail) } else { format!("{} · {} · {}", row.name, row.detail, used_note) };
-            a11y::control(ui, &resp, Role::Button, &name, Some(selected));
-            let resp = resp.on_hover_text(&name);
-            // Dragging rows: the selection if the row is in it, else just the row.
-            if resp.drag_started() {
-                let what = if selected { app.library.sel.clone() } else { vec![row.entry] };
-                resp.dnd_set_drag_payload(what);
-            }
-            let target = match row.entry {
-                LibraryEntry::Folder(f) => Some(f),
-                e => app.s.doc.parent_of(e),
-            };
-            app.library.drop_zone.rows.push((r.intersect(ui.clip_rect()), target));
-            if let Some(payload) = resp.dnd_hover_payload::<Vec<LibraryEntry>>()
-                && !payload.contains(&row.entry)
-            {
-                let hl = if let LibraryEntry::Folder(_) = row.entry { r } else { Rect::from_min_size(pos2(r.left(), r.top()), vec2(r.width(), 2.0)) };
-                ui.painter().rect_stroke(hl, T.rc(), Stroke::new(1.5, T.accent), StrokeKind::Inside);
-            }
-            if let Some(payload) = resp.dnd_release_payload::<Vec<LibraryEntry>>() {
-                dropped = Some(((*payload).clone(), target));
-            }
-            if let LibraryEntry::Folder(f) = row.entry
-                && resp.clicked()
-                && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x < icon.right() + 2.0)
-            {
-                toggle = Some(f);
-            } else if resp.clicked() {
-                clicked = Some((row.entry, ui.input(|i| i.modifiers)));
-            }
-            if resp.double_clicked() {
-                let on_name = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x >= name_rect.left());
-                if on_name {
-                    rename = Some(row.entry);
+                let name_rect = Rect::from_min_max(pos2(icon.right() + 8.0, r.top()), pos2(r.right() - 40.0, r.bottom()));
+                let uses_text = row.uses.map(|n| n.to_string()).unwrap_or_default();
+                let is_unused = matches!(row.entry, LibraryEntry::Item(i) if unused.contains(&i));
+                if let Some(n) = row.uses {
+                    p.text(r.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, &uses_text, font(Type::Data), if n == 0 { T.text_faint } else { color(Type::Caption) });
+                }
+                // Renaming: a field over the name; Enter or clicking away keeps it, Esc doesn't.
+                let editing = app.library.renaming.as_ref().is_some_and(|(e, _, _)| *e == row.entry);
+                if editing {
+                    let mut commit = None;
+                    if let Some((e, buf, focus)) = &mut app.library.renaming {
+                        // A Craft field inside the row (not the standard control height, which spilled onto the next row).
+                        let at = name_rect.shrink2(vec2(0.0, 3.0));
+                        let edit = ui.put(at, crate::interface::Input::new(buf).height(at.height()).name(tr!("Library name")).focus_once(*focus));
+                        *focus &= !crate::interface::holds_focus(&edit);
+                        // Craft reports the Escape that ends the edit; the key reaches egui only in the next pass.
+                        let esc = ui.input(|i| i.key_pressed(Key::Escape)) || crate::interface::escaped(&edit);
+                        if crate::interface::edit_ended(&edit) {
+                            commit = Some((*e, buf.clone(), !esc));
+                        }
+                    }
+                    if let Some((e, name, keep)) = commit {
+                        app.library.renaming = None;
+                        if keep && app.s.doc.entry_name(e) != Some(name.as_str()) {
+                            let mut params = entry_json(e);
+                            params["name"] = json!(name);
+                            app.run("library.rename", params);
+                        }
+                    }
                 } else {
-                    activate = Some(row.entry);
+                    let c = if is_unused { T.text_dim } else { color(Type::Body) };
+                    let galley = ui.painter().layout_no_wrap(row.name.clone(), font(Type::Body), c);
+                    let clip = ui.painter().with_clip_rect(name_rect.intersect(ui.clip_rect()));
+                    clip.galley(pos2(name_rect.left(), r.center().y - galley.size().y / 2.0), galley, c);
                 }
-            }
-            crate::interface::menu_scope(ui, |ui| {
-                Menu::context(literal(&row.name), &resp).show(ui, |ui, _| {
-                    row_menu(app, ui, row.entry);
-                    context = Some(row.entry);
-                })
+                let used_note = match row.uses {
+                    Some(0) => tr!("not used").to_string(),
+                    Some(n) => trn!("used {n} time", "used {n} times", n),
+                    None => String::new(),
+                };
+                let name = if used_note.is_empty() { format!("{} · {}", row.name, row.detail) } else { format!("{} · {} · {}", row.name, row.detail, used_note) };
+                a11y::control(ui, &resp, Role::Button, &name, Some(selected));
+                let resp = resp.on_hover_text(&name);
+                // Dragging rows: the selection if the row is in it, else just the row.
+                if resp.drag_started() {
+                    let what = if selected { app.library.sel.clone() } else { vec![row.entry] };
+                    resp.dnd_set_drag_payload(what);
+                }
+                let target = match row.entry {
+                    LibraryEntry::Folder(f) => Some(f),
+                    e => app.s.doc.parent_of(e),
+                };
+                let visible = r.intersect(ui.clip_rect());
+                app.library.drop_zone.rows.push((visible, target));
+                if let Some(payload) = resp.dnd_hover_payload::<Vec<LibraryEntry>>()
+                    && !payload.contains(&row.entry)
+                {
+                    let hl = if let LibraryEntry::Folder(_) = row.entry { r } else { Rect::from_min_size(pos2(r.left(), r.top()), vec2(r.width(), 2.0)) };
+                    ui.painter().rect_stroke(hl, T.rc(), Stroke::new(1.5, T.accent), StrokeKind::Inside);
+                }
+                if let Some(payload) = resp.dnd_release_payload::<Vec<LibraryEntry>>() {
+                    dropped = Some(((*payload).clone(), target));
+                }
+                if let LibraryEntry::Folder(f) = row.entry
+                    && resp.clicked()
+                    && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x < icon.right() + 2.0)
+                {
+                    toggle = Some(f);
+                } else if resp.clicked() {
+                    clicked = Some((row.entry, ui.input(|i| i.modifiers)));
+                }
+                if resp.double_clicked() {
+                    let on_name = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x >= name_rect.left());
+                    if on_name {
+                        rename = Some(row.entry);
+                    } else {
+                        activate = Some(row.entry);
+                    }
+                }
+                let mut opener = resp;
+                opener.rect = visible;
+                opener.interact_rect = opener.interact_rect.intersect(ui.clip_rect());
+                let menu_id = opener.id.with("library_row_menu");
+                let requested = crate::interface::context_requested(&opener) || Opener::context_release_at(&opener).is_some();
+                let mut open = requested || ui.data(|d| d.get_temp::<bool>(menu_id).unwrap_or(false));
+                if open {
+                    crate::interface::menu_scope(ui, |ui| {
+                        Menu::context(literal(&row.name), &opener).id(menu_id).open(Bind::bound(&mut open)).show(ui, |ui, _| {
+                            row_menu(app, ui, row.entry);
+                            context = Some(row.entry);
+                        })
+                    });
+                    ui.data_mut(|d| d.insert_temp(menu_id, open));
+                }
             });
         }
         // Below the rows: dropping there moves to the top level.
@@ -669,18 +682,27 @@ fn list_ui(app: &mut App, ui: &mut egui::Ui, list: &[Row], unused: &HashSet<Libr
             app.library.sel.clear();
             app.library.keys = true;
         }
-        crate::interface::menu_scope(ui, |ui| {
-            Menu::context(tr!("Library"), &resp).show(ui, |ui, _| {
-                if MenuItem::new(tr!("New Symbol…")).show(ui).ran {
-                    app.library.sel.clear();
-                    crate::new_symbol::open(app);
-                }
-                if MenuItem::new(tr!("New Folder")).show(ui).ran {
-                    app.library.sel.clear();
-                    new_folder(app);
-                }
-            })
-        });
+        let mut opener = resp;
+        opener.rect = r.intersect(ui.clip_rect());
+        opener.interact_rect = opener.interact_rect.intersect(ui.clip_rect());
+        let menu_id = opener.id.with("library_empty_menu");
+        let requested = crate::interface::context_requested(&opener) || Opener::context_release_at(&opener).is_some();
+        let mut open = requested || ui.data(|d| d.get_temp::<bool>(menu_id).unwrap_or(false));
+        if open {
+            crate::interface::menu_scope(ui, |ui| {
+                Menu::context(tr!("Library"), &opener).id(menu_id).open(Bind::bound(&mut open)).show(ui, |ui, _| {
+                    if MenuItem::new(tr!("New Symbol…")).show(ui).ran {
+                        app.library.sel.clear();
+                        crate::new_symbol::open(app);
+                    }
+                    if MenuItem::new(tr!("New Folder")).show(ui).ran {
+                        app.library.sel.clear();
+                        new_folder(app);
+                    }
+                })
+            });
+            ui.data_mut(|d| d.insert_temp(menu_id, open));
+        }
     });
     app.library.context = context;
     app.library.list_rect = Some(scroll.inner_rect);
@@ -1365,5 +1387,46 @@ mod tests {
         assert_eq!(names(&s, &mut v), [n(0, "Characters"), n(1, "Ball"), n(0, "Ball copy")]);
         v.filter = "nothing like it".into();
         assert!(names(&s, &mut v).is_empty());
+    }
+
+    /// Right-clicking below the visible Library scroll area (where a scrolled-out row's unclipped
+    /// rectangle lies) must not open that hidden row's context menu or select it.
+    #[test]
+    fn right_clicking_below_scrolled_library_list_does_not_open_hidden_row_menu() {
+        let (ctx, mut app) = app();
+        for i in 0..20 {
+            app.run("library.new_symbol", json!({"name": format!("Item {i:02}"), "kind": "graphic"}));
+        }
+        app.library.sel.clear();
+        let pass = |app: &mut App, events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 600.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| panel(app, ui));
+            out.textures_delta.clear();
+        };
+        for _ in 0..3 {
+            pass(&mut app, Vec::new());
+        }
+        let list = app.library.list_rect.expect("Library list rect recorded");
+        // Below the visible 200 pt scroll area, right where scrolled-out rows sit unclipped.
+        let outside = pos2(list.center().x, list.bottom() + 24.0);
+        let secondary = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        pass(&mut app, vec![egui::Event::PointerMoved(outside), secondary(outside, true)]);
+        pass(&mut app, vec![secondary(outside, false)]);
+        pass(&mut app, Vec::new());
+        assert!(craft::ui::runtime::overlay::top(&ctx).is_none(), "no menu opened outside the visible list");
+        assert!(app.library.sel.is_empty(), "hidden row was not selected: {:?}", app.library.sel);
+        // Right-clicking a visible row inside the list still opens its context menu.
+        let visible = pos2(list.center().x, list.top() + TARGET * 0.5);
+        pass(&mut app, vec![egui::Event::PointerMoved(visible), secondary(visible, true)]);
+        pass(&mut app, vec![secondary(visible, false)]);
+        pass(&mut app, Vec::new());
+        assert!(craft::ui::runtime::overlay::top(&ctx).is_some(), "visible row opened its menu");
+        assert_eq!(app.library.sel.len(), 1, "visible row was selected");
     }
 }

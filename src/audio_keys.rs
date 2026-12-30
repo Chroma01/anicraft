@@ -528,7 +528,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         if let Some(e) = &d.error {
             ui.add_space(4.0);
-            ui.caption(text(Type::Caption, e.clone()).color(T.error));
+            crate::interface::error_notice(ui, e.clone(), true);
         }
         ui.add_space(10.0);
         ui.horizontal(|ui| {

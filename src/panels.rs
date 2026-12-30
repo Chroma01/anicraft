@@ -803,52 +803,79 @@ pub(crate) fn align_panel(app: &mut App, ui: &mut egui::Ui) {
 pub(crate) fn history(app: &mut App, ui: &mut egui::Ui) {
     let picked: std::collections::BTreeSet<usize> = crate::macros_ui::picked(app).into_iter().collect();
     let hist = app.s.history();
-    let past: Vec<String> = hist.undo_labels().map(str::to_string).collect();
-    let future: Vec<String> = hist.redo_labels().map(str::to_string).collect();
+    let past: Vec<&str> = hist.undo_labels().collect();
+    let future: Vec<&str> = hist.redo_labels().collect();
     let evicted = hist.evicted;
+    let total_rows = 1 + past.len() + future.len();
     let mut target = None;
     // (step, toggle, range)
     let mut pick: Option<(usize, bool, bool)> = None;
     let mut save = false;
     let footer = crate::theme::TARGET + 8.0;
     let tip = tr!("Click to go back to this step · Ctrl+click picks it for Save As Command, Shift+click a range");
-    egui::ScrollArea::vertical().id_salt("history").max_height((ui.available_height() - footer).max(crate::theme::TARGET)).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-        let base = if evicted > 0 { tr!("… older steps freed (memory budget)") } else { tr!("Opened document") };
-        if ui.choice(past.is_empty() && picked.is_empty(), text(Type::Body, base).color(if evicted > 0 { T.text_faint } else { T.text_dim })).clicked() {
-            target = Some(0);
-        }
-        let rows = past.iter().map(|l| (l, false)).chain(future.iter().map(|l| (l, true)));
-        for (i, (label, undone)) in rows.enumerate() {
-            let current = i + 1 == past.len();
-            let on = picked.contains(&i);
-            let shown = crate::i18n::t_dyn(label).into_owned();
-            // With steps picked, the picks are highlighted and the current step is marked.
-            let shown = if current && !picked.is_empty() { format!("› {shown}") } else { shown };
-            let t = if undone { text(Type::Body, shown).color(T.text_faint).italics() } else { text(Type::Body, shown) };
-            let r = ui.choice(if picked.is_empty() { current } else { on }, t).on_hover_text(tip);
-            if r.clicked() {
-                let m = ui.input(|i| i.modifiers);
-                if m.command || m.shift {
-                    pick = Some((i, m.command, m.shift));
-                } else {
-                    target = Some(i + 1);
-                }
-            }
-            r.context_menu(|ui| {
-                if ui.action(if on { tr!("Unpick Step") } else { tr!("Pick for Save As Command") }).clicked() {
-                    pick = Some((i, true, false));
-                    ui.close();
-                }
-                if ui.action(tr!("Save As Command…")).clicked() {
-                    if !on {
-                        pick = Some((i, true, false));
+    egui::ScrollArea::vertical()
+        .id_salt("history")
+        .max_height((ui.available_height() - footer).max(crate::theme::TARGET))
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show_rows(ui, crate::theme::TARGET, total_rows, |ui, range| {
+            for row in range {
+                if row == 0 {
+                    let base = if evicted > 0 { tr!("… older steps freed (memory budget)") } else { tr!("Opened document") };
+                    let clicked = ui
+                        .push_id("history_base", |ui| {
+                            ui.choice(
+                                past.is_empty() && picked.is_empty(),
+                                text(Type::Body, base).color(if evicted > 0 { T.text_faint } else { T.text_dim }),
+                            )
+                            .clicked()
+                        })
+                        .inner;
+                    if clicked {
+                        target = Some(0);
                     }
-                    save = true;
-                    ui.close();
+                    continue;
                 }
-            });
-        }
-    });
+                let i = row - 1;
+                let (label, undone) = if let Some(l) = past.get(i) {
+                    (*l, false)
+                } else if let Some(l) = future.get(i - past.len()) {
+                    (*l, true)
+                } else {
+                    continue;
+                };
+                let current = i + 1 == past.len();
+                let on = picked.contains(&i);
+                let shown = crate::i18n::t_dyn(label).into_owned();
+                // With steps picked, the picks are highlighted and the current step is marked.
+                let shown = if current && !picked.is_empty() { format!("› {shown}") } else { shown };
+                let t = if undone { text(Type::Body, shown).color(T.text_faint).italics() } else { text(Type::Body, shown) };
+                ui.push_id(row, |ui| {
+                    let r = ui.choice(if picked.is_empty() { current } else { on }, t).on_hover_text(tip);
+                    if r.clicked() {
+                        let m = ui.input(|i| i.modifiers);
+                        if m.command || m.shift {
+                            pick = Some((i, m.command, m.shift));
+                        } else {
+                            target = Some(i + 1);
+                        }
+                    }
+                    r.context_menu(|ui| {
+                        if ui.action(if on { tr!("Unpick Step") } else { tr!("Pick for Save As Command") }).clicked() {
+                            pick = Some((i, true, false));
+                            ui.close();
+                        }
+                        if ui.action(tr!("Save As Command…")).clicked() {
+                            if !on {
+                                pick = Some((i, true, false));
+                            }
+                            save = true;
+                            ui.close();
+                        }
+                    });
+                });
+            }
+        });
     ui.horizontal_wrapped(|ui| {
         ui.set_min_height(crate::theme::TARGET);
         if picked.is_empty() {
@@ -1763,42 +1790,45 @@ fn swap_menu<I: craft::behavior::value::Value>(
     ui: &mut egui::Ui,
     label: &str,
     tip: &str,
-    mut paths: Vec<(I, String)>,
+    mut paths: impl FnMut() -> Vec<(I, String)>,
     current: I,
     mixed: bool,
 ) -> Option<I> {
-    use craft::ui::contract::{Entry, Trigger};
-    use craft::ui::menu::Menu;
+    use craft::ui::contract::{Entry, ShowContainer as _, Trigger};
+    use craft::ui::menu::{Menu, MenuRow, menu_rows};
 
     let button = ui.action(tr!("Swap…")).named(label).on_hover_text(tip);
-    paths.sort_by_cached_key(|(_, path)| path.to_lowercase());
-    let entries: Vec<_> = paths
-        .into_iter()
-        .map(|(id, path)| {
-            let checked = id == current;
-            Entry::new(id, craft::keymap::mnemonic::literal(&path)).checked(checked)
+    let mut rows: Option<Vec<MenuRow<I>>> = None;
+    let shown = crate::interface::menu_scope(ui, |ui| {
+        crate::interface::hang(Menu::new(label.to_owned()).values().opened_by(&button, Trigger::Press), ui, &button).show(ui, |ui, _| {
+            let rows = rows.get_or_insert_with(|| {
+                let mut list = paths();
+                list.sort_by_cached_key(|(_, path)| path.to_lowercase());
+                list.into_iter()
+                    .map(|(id, path)| {
+                        let checked = id == current;
+                        Entry::new(id, craft::keymap::mnemonic::literal(&path)).checked(checked).into()
+                    })
+                    .collect()
+            });
+            menu_rows(ui, rows)
         })
-        .collect();
-    let pick = crate::interface::menu_scope(ui, |ui| {
-        crate::interface::hang(Menu::new(label.to_owned()).values().opened_by(&button, Trigger::Press), ui, &button).pick(ui, &entries)
     });
-    crate::interface::hung(ui, &button, &pick.response);
-    pick.picked.filter(|id| mixed || *id != current)
+    crate::interface::hung(ui, &button, &shown.output.response);
+    shown.inner.flatten().filter(|id| mixed || *id != current)
 }
 
 /// The bitmap a placed bitmap or bitmap fill shows, with Swap Bitmap (ADR 0053): another
 /// Library bitmap in its place, for every selected bitmap.
 fn bitmap_row(app: &mut App, ui: &mut egui::Ui, current: anicraft_engine::doc::BitmapId, differs: bool) {
     let name = app.s.doc.bitmap(current).map_or_else(|| tr!("missing bitmap").to_string(), |b| format!("{} · {}×{}", b.name, b.width, b.height));
-    let choices =
-        app.s.doc.bitmaps.iter().map(|b| (b.id, app.s.doc.entry_path(anicraft_engine::doc::LibraryEntry::Item(LibraryItem::Bitmap(b.id))))).collect();
     row_prose(ui, tr!("Bitmap"), |ui| {
         ui.caption(text(Type::Body, name));
         if let Some(id) = swap_menu(
             ui,
             tr!("Swap Bitmap"),
             tr!("Show another bitmap from the Library here, keeping its position and transform"),
-            choices,
+            || app.s.doc.bitmaps.iter().map(|b| (b.id, app.s.doc.entry_path(anicraft_engine::doc::LibraryEntry::Item(LibraryItem::Bitmap(b.id))))).collect(),
             current,
             differs,
         ) {
@@ -1964,7 +1994,7 @@ fn text_field_rows(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             // A Craft menu: the first set takes the focus when it opens, the arrows, Home and End rove it.
             let title = tr!("Add a set of characters to embed");
             let add = ui.action(tr!("Add")).on_hover_text(title);
-            let menu = Menu::new(title).id(egui::Id::unique("anicraft.text.embed")).opened_by(&add, Trigger::Press);
+            let menu = Menu::new(title).id(ui.scope_id().with("anicraft.text.embed")).opened_by(&add, Trigger::Press);
             let shown = crate::interface::menu_scope(ui, |ui| {
                 crate::interface::hang(menu, ui, &add).show(ui, |ui, _| {
                     let sets: [(&str, String); 5] = [
@@ -2056,14 +2086,12 @@ fn symbol_type_row(app: &mut App, ui: &mut egui::Ui, symbol: anicraft_engine::do
 }
 
 fn swap_row(app: &mut App, ui: &mut egui::Ui, current: anicraft_engine::doc::SymbolId, mixed_symbol: bool) {
-    let choices =
-        app.s.doc.library.iter().map(|x| (x.id, app.s.doc.entry_path(anicraft_engine::doc::LibraryEntry::Item(LibraryItem::Symbol(x.id))))).collect();
     ui.allocate_ui_with_layout(vec2(ui.available_width(), ui.spacing().interact_size.y), egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if let Some(id) = swap_menu(
             ui,
             tr!("Swap Symbol"),
             tr!("Show another symbol here, keeping position, colour effect, filters and name"),
-            choices,
+            || app.s.doc.library.iter().map(|x| (x.id, app.s.doc.entry_path(anicraft_engine::doc::LibraryEntry::Item(LibraryItem::Symbol(x.id))))).collect(),
             current,
             mixed_symbol,
         ) {
@@ -2493,30 +2521,39 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
                 // The horizontal layout only senses hover, so its response never sees a secondary
                 // click. Anchor the menu on the grip (keyboard and accessibility requests) with the
                 // header's visible bounds, so a right-click anywhere on the header opens it.
-                use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
+                use craft::ui::contract::overlay::Opener;
+                use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
                 use craft::ui::menu::{Menu, MenuItem};
                 let mut opener = grip;
-                opener.rect = header.response.rect.intersect(ui.clip_rect());
-                crate::interface::menu_scope(ui, |ui| {
-                    Menu::context(craft::keymap::mnemonic::literal(fname), &opener).show(ui, |ui, _| {
-                        if MenuItem::new(tr!("Move Up")).enabled(i > 0).show(ui).ran {
-                            act = Some(FilterAct::Move(i, i - 1));
-                        }
-                        if MenuItem::new(tr!("Move Down")).enabled(i + 1 < n).show(ui).ran {
-                            act = Some(FilterAct::Move(i, i + 1));
-                        }
-                        ui.rule();
-                        if MenuItem::new(if on { tr!("Turn Off") } else { tr!("Turn On") }).show(ui).ran {
-                            act = Some(FilterAct::Enable(Some(i), !on));
-                        }
-                        if MenuItem::new(tr!("Copy Filter")).show(ui).ran {
-                            act = Some(FilterAct::Copy(Some(i)));
-                        }
-                        if MenuItem::new(tr!("Remove Filter")).show(ui).ran {
-                            act = Some(FilterAct::Remove(Some(i)));
-                        }
-                    })
-                });
+                let visible = header.response.rect.intersect(ui.clip_rect());
+                opener.rect = visible;
+                opener.interact_rect = visible;
+                let menu_id = opener.id.with("filter_card_menu");
+                let requested = crate::interface::context_requested(&opener) || Opener::context_release_at(&opener).is_some();
+                let mut menu_open = requested || ui.data(|d| d.get_temp::<bool>(menu_id).unwrap_or(false));
+                if menu_open {
+                    crate::interface::menu_scope(ui, |ui| {
+                        Menu::context(craft::keymap::mnemonic::literal(fname), &opener).id(menu_id).open(Bind::bound(&mut menu_open)).show(ui, |ui, _| {
+                            if MenuItem::new(tr!("Move Up")).enabled(i > 0).show(ui).ran {
+                                act = Some(FilterAct::Move(i, i - 1));
+                            }
+                            if MenuItem::new(tr!("Move Down")).enabled(i + 1 < n).show(ui).ran {
+                                act = Some(FilterAct::Move(i, i + 1));
+                            }
+                            ui.rule();
+                            if MenuItem::new(if on { tr!("Turn Off") } else { tr!("Turn On") }).show(ui).ran {
+                                act = Some(FilterAct::Enable(Some(i), !on));
+                            }
+                            if MenuItem::new(tr!("Copy Filter")).show(ui).ran {
+                                act = Some(FilterAct::Copy(Some(i)));
+                            }
+                            if MenuItem::new(tr!("Remove Filter")).show(ui).ran {
+                                act = Some(FilterAct::Remove(Some(i)));
+                            }
+                        })
+                    });
+                    ui.data_mut(|d| d.insert_temp(menu_id, menu_open));
+                }
                 if !open {
                     return;
                 }
@@ -4232,7 +4269,7 @@ mod tests {
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 600.0))), events, ..Default::default() };
         let paths = vec![(1, "b".to_owned()), (2, "A & B".to_owned()), (3, "c".to_owned())];
         let mut picked = None;
-        let mut out = ctx.run_ui(input, |ui| picked = swap_menu(ui, "Swap Symbol", "tip", paths.clone(), 2, mixed));
+        let mut out = ctx.run_ui(input, |ui| picked = swap_menu(ui, "Swap Symbol", "tip", || paths.clone(), 2, mixed));
         out.textures_delta.clear();
         (picked, out.platform_output.accesskit_update.expect("swap accessibility"))
     }
@@ -5241,5 +5278,179 @@ mod tests {
         let gradient = fill_value(Some(&s.style.fill_paint()));
         let none = fill_value(None);
         assert!(none != solid && solid != gradient && none != gradient);
+    }
+
+    /// With `pointer_scoped_field_wheel(true)` enabled on the root env, scrolling the wheel with
+    /// the pointer elsewhere in Properties scrolls the panel and leaves a focused number field
+    /// unchanged.
+    #[test]
+    fn wheel_away_from_focused_properties_field_scrolls_panel_without_changing_value() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let session = anicraft_engine::Session::new(anicraft_engine::doc::sample::demo());
+        let mut app = App::with_context(&ctx, session, Some(std::path::PathBuf::from("unused.png")));
+        app.run("layer.select", json!({"index": 0}));
+        app.run("edit.select_all", json!({}));
+        let before_x = app.s.selected_elements().first().expect("selected element").1.transform.decompose().tx;
+        // Short Properties panel so vertical scrolling has room to move.
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 220.0));
+        let run = |app: &mut App, events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                egui::ScrollArea::vertical().id_salt("props_wheel_test").auto_shrink([false, false]).show(ui, |ui| {
+                    properties(app, ui);
+                });
+            });
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = run(&mut app, vec![]);
+        }
+        let pos_x_bounds = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)]| {
+            nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("Position X") && n.bounds().is_some())
+                .and_then(|(_, n)| n.bounds())
+                .expect("Position X field")
+        };
+        let bx = pos_x_bounds(&nodes);
+        let click_at = pos2(((bx.x0 + bx.x1) * 0.5) as f32, ((bx.y0 + bx.y1) * 0.5) as f32);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: click_at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut app, vec![egui::Event::PointerMoved(click_at), press(true)]);
+        run(&mut app, vec![press(false)]);
+        nodes = run(&mut app, vec![]);
+        assert!(ctx.memory(|m| m.focused().is_some()), "Position X holds focus");
+        let y_before = pos_x_bounds(&nodes).y0;
+        // Move the pointer elsewhere in Properties (away from Position X) and scroll down.
+        let elsewhere = pos2(screen.right() - 24.0, screen.bottom() - 24.0);
+        assert!(!Rect::from_min_max(pos2(bx.x0 as f32, bx.y0 as f32), pos2(bx.x1 as f32, bx.y1 as f32)).contains(elsewhere));
+        run(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(elsewhere),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -80.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                    source: egui::MouseWheelSource::Wheel,
+                },
+            ],
+        );
+        nodes = run(&mut app, vec![]);
+        let after_x = app.s.selected_elements().first().expect("selected element").1.transform.decompose().tx;
+        let y_after = pos_x_bounds(&nodes).y0;
+        assert!((after_x - before_x).abs() < 1e-3, "Position X stayed unchanged ({before_x} -> {after_x})");
+        assert!(y_after < y_before - 1.0, "Properties panel scrolled ({y_before} -> {y_after})");
+    }
+
+    /// The History panel keeps dimmed italic styling on undone steps and dimmed styling on the
+    /// "Opened document" row, distinct from done steps.
+    #[test]
+    fn history_panel_draws_undone_steps_dimmed_and_italic() {
+        let ctx = egui::Context::default();
+        let session = anicraft_engine::Session::new(anicraft_engine::doc::sample::demo());
+        let mut app = App::with_context(&ctx, session, Some(std::path::PathBuf::from("unused.png")));
+        app.run("layer.select", json!({"index": 0}));
+        app.run("edit.select_all", json!({}));
+        app.run("element.translate", json!({"dx": 10.0, "dy": 0.0}));
+        app.run("modify.rotate_cw", json!({}));
+        app.run("edit.undo", json!({}));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 320.0));
+        let mut drawn: Vec<(String, Color32, bool)> = Vec::new();
+        for _ in 0..2 {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| history(&mut app, ui));
+            out.textures_delta.clear();
+            drawn.clear();
+            let mut shapes: Vec<egui::Shape> = out.shapes.into_iter().map(|s| s.shape).collect();
+            while let Some(shape) = shapes.pop() {
+                match shape {
+                    egui::Shape::Vec(inner) => shapes.extend(inner),
+                    egui::Shape::Text(t) => {
+                        let fmt = &t.galley.job.sections[0].format;
+                        let ink = if fmt.color == Color32::PLACEHOLDER { t.fallback_color } else { fmt.color };
+                        drawn.push((t.galley.job.text.clone(), ink, fmt.italics));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let find = |needle: &str| {
+            drawn
+                .iter()
+                .find(|(s, ..)| s.contains(needle))
+                .cloned()
+                .unwrap_or_else(|| panic!("expected history row containing {needle:?}, got {drawn:?}"))
+        };
+        let (_, base_ink, base_italic) = find("Opened document");
+        let (_, done_ink, done_italic) = find("Move");
+        let (_, undone_ink, undone_italic) = find("Rotate");
+        assert_eq!(base_ink, T.text_dim, "Opened document row is dimmed");
+        assert!(!base_italic);
+        assert!(!done_italic, "done step is upright");
+        assert_eq!(undone_ink, T.text_faint, "undone step is faint");
+        assert_ne!(undone_ink, done_ink, "undone step ink differs from done step ink");
+        assert!(undone_italic, "undone step is italic");
+    }
+
+    /// `swap_menu` does not collect or sort its path list while the menu is closed, and invokes the
+    /// closure when opened.
+    #[test]
+    fn swap_menu_builds_entries_lazily_only_when_opened() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 600.0));
+        let calls = std::cell::Cell::new(0usize);
+        let pass = |events: Vec<egui::Event>| {
+            let mut button_rect = Rect::NOTHING;
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let _ = swap_menu(
+                    ui,
+                    "Swap Symbol",
+                    "tip",
+                    || {
+                        calls.set(calls.get() + 1);
+                        vec![(1u64, "b".to_owned()), (2, "a".to_owned())]
+                    },
+                    1,
+                    false,
+                );
+            });
+            out.textures_delta.clear();
+            if let Some(tree) = out.platform_output.accesskit_update
+                && let Some((_, node)) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Swap Symbol"))
+                && let Some(b) = node.bounds()
+            {
+                button_rect = Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
+            }
+            button_rect
+        };
+        let mut button_rect = Rect::NOTHING;
+        for _ in 0..4 {
+            button_rect = pass(vec![]);
+        }
+        assert_eq!(calls.get(), 0, "closed Swap menu never evaluates its paths closure");
+        let at = button_rect.center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        pass(vec![egui::Event::PointerMoved(at), press(true)]);
+        pass(vec![press(false)]);
+        pass(vec![]);
+        assert!(calls.get() > 0, "opening Swap menu evaluates its paths closure");
     }
 }

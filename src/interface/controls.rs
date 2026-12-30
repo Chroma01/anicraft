@@ -114,12 +114,29 @@ impl EditorUi for Ui {
 
     fn rule(&mut self) -> Response {
         let horizontal = self.layout().is_horizontal();
+        if !horizontal && craft::ui::runtime::env::Env::of(self).get::<craft::ui::contract::InMenu>().0 {
+            return Divider::horizontal().show(self);
+        }
         let room = if self.is_sizing_pass() { Vec2::ZERO } else { self.available_size_before_wrap() };
         let (divider, size) =
             if horizontal { (Divider::vertical(), egui::vec2(6., room.y)) } else { (Divider::horizontal(), egui::vec2(room.x, 6.)) };
         let (id, rect) = self.allocate_space(size);
         divider.id(id).show_at(self, rect)
     }
+}
+
+/// An inline error notice in the palette's error tone. Set `announce` when no other live region
+/// (such as the status bar) already announces the same error.
+pub fn error_notice(ui: &mut Ui, message: impl Into<String>, announce: bool) -> Response {
+    use craft::theme::variant::Tone;
+    use craft::ui::contract::Politeness;
+    use craft::ui::notices::{Notice, NoticeLayout};
+
+    let mut notice = Notice::new(Tone::Bad, message.into()).layout(NoticeLayout::Inline);
+    if announce {
+        notice = notice.announce(Politeness::Polite);
+    }
+    notice.show(ui).response
 }
 
 /// Draw the palette’s radio outline inside Craft’s well. A centred stroke clips at the edge and doubles the ring in light and
@@ -209,8 +226,10 @@ fn unexposed_while_sizing(ui: &Ui, rect: egui::Rect, id: egui::Id) {
     }
 }
 
-/// Craft's `space.pad.regular` at the compact density: the horizontal inset of a menu row's content.
-const MENU_ROW_INSET: f32 = 8.;
+/// The horizontal inset of a menu row's content from Craft's resolved theme tokens (`space.pad.regular`).
+fn menu_row_inset(ui: &Ui) -> f32 {
+    craft::ui::runtime::env::Env::of(ui).tokens.space.pad.regular
+}
 
 pub struct Action {
     label: WidgetText,
@@ -271,7 +290,7 @@ impl Widget for Action {
         // (which menus cut to a couple of pixels). Allocate for that inset, or the
         // widest row of a popup is narrower than its label and Craft elides it.
         if menu {
-            pad.x = pad.x.max(MENU_ROW_INSET);
+            pad.x = pad.x.max(menu_row_inset(ui));
         }
         let available = (ui.available_width() - 2. * pad.x).max(1.);
         let tinted_label = self.fill.is_some() && matches!(self.label, WidgetText::RichText(_));
@@ -366,15 +385,15 @@ impl Widget for Action {
             response
         } else if let Some(selected) = self.selected {
             let toggle = ToggleButton::new(label, Bind::given(selected)).id(id);
-            let response = if self.format_mark || mono {
-                // The mark demonstrates its style. Craft keeps the name, face, input and focus.
-                // Reuse the measured run for the ink so italic and underline survive.
-                // This resting outline is the toggle's only edge (no frame_edge too, or it is painted twice).
+            let styled = text.job.sections.iter().any(|run| {
+                run.format.italics || !run.format.underline.is_empty() || (run.format.color != Color32::PLACEHOLDER && run.format.color != T.text)
+            });
+            let response = if self.format_mark || mono || styled {
+                // The mark or styled label demonstrates its style (formatting marks, monospace keys,
+                // History's dimmed/italic rows). Craft keeps the name, face, input and focus while
+                // the measured galley preserves colour, italics and underline.
                 let response = toggle.painted("").show_at(ui, rect).edit.response;
-                let edge = ui.visuals().widgets.inactive.bg_stroke;
-                if selected && !edge.is_empty() && !response.hovered() && !response.has_focus() {
-                    ui.painter().rect_stroke(rect, T.rc(), edge, egui::StrokeKind::Inside);
-                }
+                frame_edge(ui, &response, rect, Some(selected));
                 ui.painter().with_clip_rect(rect).galley(rect.center() - text.size() * 0.5, text, T.text);
                 response
             } else {
@@ -600,7 +619,7 @@ fn submenu(ui: &mut Ui, label: WidgetText, body: impl FnOnce(&mut Ui)) -> Respon
     // as for Action's menu rows: allocated with egui's, a submenu row that is the widest of its popup is narrower than
     // its label and Craft elides it (the Filter presets popup's "Built-in Pr…", "Rename Pr…", "Delete Pre…").
     let mut pad = ui.spacing().button_padding;
-    pad.x = pad.x.max(MENU_ROW_INSET);
+    pad.x = pad.x.max(menu_row_inset(ui));
     let name = label.text().to_owned();
     let text = label.into_galley(ui, Some(TextWrapMode::Extend), (ui.available_width() - 2. * pad.x).max(1.), TextStyle::Button);
     let arrow = ui.spacing().icon_width + ui.spacing().item_spacing.x;
@@ -1219,15 +1238,16 @@ mod tests {
     fn a_menu_row_is_wide_enough_for_its_label_and_the_craft_inset() {
         let ctx = egui::Context::default();
         let label = "Copy All Filters";
-        let (mut rect, mut text) = (egui::Rect::NOTHING, 0.0);
+        let (mut rect, mut text, mut inset) = (egui::Rect::NOTHING, 0.0, 0.0);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.spacing_mut().button_padding = egui::vec2(2., 0.);
+            inset = menu_row_inset(ui);
             text = ui.painter().layout_no_wrap(label.to_owned(), font(Type::Body), egui::Color32::WHITE).size().x;
             rect = ui.add(Action::new(label).shortcut_text("F")).rect;
         });
         out.textures_delta.clear();
         let key = ui_key_width(&ctx);
-        assert!(rect.width() >= text + 2. * MENU_ROW_INSET + key - 0.5, "row {} vs label {text} + inset + key {key}", rect.width());
+        assert!(rect.width() >= text + 2. * inset + key - 0.5, "row {} vs label {text} + inset {inset} + key {key}", rect.width());
     }
 
     /// Allow for the submenu arrow when its row has the widest label.
@@ -2247,5 +2267,151 @@ mod tests {
 
     fn ui_key_width(ctx: &egui::Context) -> f32 {
         ctx.fonts_mut(|f| f.layout_no_wrap("F".to_owned(), font(Type::Key), T.text_faint).size().x)
+    }
+
+    /// Choices whose labels carry colour or italics (such as History's dimmed/italic undone steps
+    /// and its dimmed "Opened document" row) keep their style rather than drawing plain.
+    #[test]
+    fn styled_choices_keep_their_colour_and_italics() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 200.));
+        crate::interface::before_input(&ctx, 1.0);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.choice(false, text(Type::Body, "Opened document").color(T.text_dim));
+            ui.choice(true, text(Type::Body, "Move"));
+            ui.choice(false, text(Type::Body, "Rotate").color(T.text_faint).italics());
+        });
+        out.textures_delta.clear();
+        let mut shapes = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+        let mut drawn: Vec<(String, Color32, bool)> = Vec::new();
+        while let Some(shape) = shapes.pop() {
+            match shape {
+                egui::Shape::Vec(inner) => shapes.extend(inner),
+                egui::Shape::Text(t) => {
+                    let fmt = &t.galley.job.sections[0].format;
+                    let ink = if fmt.color == Color32::PLACEHOLDER { t.fallback_color } else { fmt.color };
+                    drawn.push((t.galley.job.text.clone(), ink, fmt.italics));
+                }
+                _ => {}
+            }
+        }
+        let find = |label: &str| drawn.iter().find(|(s, ..)| s == label).cloned().unwrap_or_else(|| panic!("painted {label}: {drawn:?}"));
+        let (_, base_ink, base_italic) = find("Opened document");
+        let (_, done_ink, done_italic) = find("Move");
+        let (_, undone_ink, undone_italic) = find("Rotate");
+        assert_eq!(base_ink, T.text_dim, "dimmed base row keeps its colour");
+        assert!(!base_italic);
+        assert!(!done_italic);
+        assert_eq!(undone_ink, T.text_faint, "undone step keeps its faint colour");
+        assert_ne!(undone_ink, done_ink, "undone step colour differs from done step");
+        assert!(undone_italic, "undone step keeps its italics");
+    }
+
+    /// In hairline palettes (Light), `EditorUi::check` paints its square around the checkbox box
+    /// itself (Craft's response rect is the box, not box + label), never overlapping the label.
+    #[test]
+    fn checkbox_outline_in_light_palette_sits_on_the_box_not_the_label() {
+        use crate::theme::Palette;
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        crate::theme::apply_palette(&ctx, Palette::Light);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 120.));
+        let mut on = false;
+        let mut box_rect = egui::Rect::NOTHING;
+        crate::interface::before_input(&ctx, 1.0);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            box_rect = crate::theme::checkbox(ui, &mut on, "Preview on the stage").rect;
+        });
+        out.textures_delta.clear();
+        let mut shapes = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+        let mut label_rect = None;
+        let mut squares = Vec::new();
+        while let Some(shape) = shapes.pop() {
+            match shape {
+                egui::Shape::Vec(inner) => shapes.extend(inner),
+                egui::Shape::Text(t) if t.galley.job.text == "Preview on the stage" => {
+                    label_rect = Some(egui::Rect::from_min_size(t.pos, t.galley.size()));
+                }
+                egui::Shape::Rect(r) if r.stroke.width > 0. && (r.rect.width() - r.rect.height()).abs() < 1.0 => {
+                    squares.push(r.rect);
+                }
+                _ => {}
+            }
+        }
+        let label_rect = label_rect.expect("checkbox painted its label");
+        assert!(box_rect.right() <= label_rect.left() + 0.5, "checkbox response is the box ({box_rect:?}), left of label ({label_rect:?})");
+        assert!(
+            squares.iter().any(|sq| sq.center().distance(box_rect.center()) < 1.0 && !sq.intersects(label_rect)),
+            "outline square sits on the box ({box_rect:?}), clear of label ({label_rect:?}); squares={squares:?}"
+        );
+        crate::theme::apply_palette(&ctx, Palette::Graphite);
+    }
+
+    /// `error_notice` renders Craft's inline error notice and only attaches a polite alert live
+    /// region when `announce` is true (avoiding duplicate announcements beside the status bar).
+    #[test]
+    fn error_notice_announces_only_when_requested() {
+        use egui::accesskit::{Live, Role};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 200.));
+        let mut nodes = Vec::new();
+        for _ in 0..2 {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                error_notice(ui, "Announced error", true);
+                error_notice(ui, "Silent error", false);
+            });
+            out.textures_delta.clear();
+            nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        }
+        let find = |text: &str| nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some(text)).unwrap_or_else(|| panic!("missing notice {text:?}"));
+        let loud = find("Announced error");
+        let quiet = find("Silent error");
+        assert_eq!(loud.role(), Role::Alert);
+        assert_eq!(loud.live(), Some(Live::Polite));
+        assert_eq!(quiet.role(), Role::Label);
+        assert_eq!(quiet.live(), None);
+    }
+
+    /// Inside a Craft menu, `ui.rule()` delegates to `Divider::horizontal().show(ui)` so it gets
+    /// Craft's menu separator spacing (> 6 pt), while panels keep the compact 6 pt rule.
+    #[test]
+    fn rule_uses_craft_menu_divider_inside_craft_menus() {
+        use craft::ui::contract::{Show as _, ShowContainer as _, Trigger};
+        use craft::ui::menu::{Menu, MenuItem};
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 300.));
+        let run = |events: Vec<egui::Event>| {
+            let (mut panel_h, mut menu_h, mut opener_rect) = (0.0_f32, 0.0_f32, egui::Rect::NOTHING);
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                panel_h = ui.rule().rect.height();
+                let opener = Button::new("Menu").show(ui).response;
+                opener_rect = opener.rect;
+                let _ = Menu::new("Test menu").opened_by(&opener, Trigger::Press).show(ui, |ui, _| {
+                    MenuItem::new("First").show(ui);
+                    menu_h = ui.rule().rect.height();
+                    MenuItem::new("Second").show(ui);
+                });
+            });
+            out.textures_delta.clear();
+            (panel_h, menu_h, opener_rect)
+        };
+        let (_, _, opener_rect) = run(vec![]);
+        let at = opener_rect.center();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        run(vec![egui::Event::PointerMoved(at), press(true)]);
+        run(vec![press(false)]);
+        let (panel_h, menu_h, _) = run(vec![]);
+        assert!((panel_h - 6.0).abs() < 0.5, "panel rule stays 6 pt ({panel_h})");
+        assert!(menu_h > 10.0, "Craft menu divider takes Craft's menu separator spacing ({menu_h})");
     }
 }

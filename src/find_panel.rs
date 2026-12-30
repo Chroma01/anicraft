@@ -447,7 +447,7 @@ fn panel(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     // What was found.
     if let Some(e) = err {
-        ui.caption(text(Type::Caption, e).color(T.error));
+        crate::interface::error_notice(ui, e, true);
         return;
     }
     if !app.find.ready() {

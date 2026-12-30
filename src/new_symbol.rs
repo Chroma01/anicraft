@@ -4,7 +4,7 @@
 use crate::interface::EditorUi as _;
 use crate::a11y::Named;
 use crate::app::App;
-use crate::theme::{FORM_LABEL_DOCK, T, Type, form_row, text};
+use crate::theme::{FORM_LABEL_DOCK, form_row};
 use anicraft_engine::doc::{FolderId, LibraryEntry, LibraryItem, SymbolId, SymbolKind};
 use egui::Key;
 use serde_json::json;
@@ -100,7 +100,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     .set_name(tr!("Folder"));
             });
             if let Some(err) = &d.error {
-                ui.caption(text(Type::Caption, err).color(T.error));
+                crate::interface::error_notice(ui, err, false);
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
