@@ -102,7 +102,36 @@ fn finish_edit(response: &Response) {
 /// A discrete step, such as an accessibility action, is a complete edit
 /// even when the control stays focused for the next step.
 pub fn number_committed(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("anicraft_number_commit"))) == Some(ctx.cumulative_pass_nr())
+    let key = egui::Id::unique(("anicraft_number_commit", ctx.viewport_id()));
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(key)) == Some(pass)
+}
+
+/// Whether `id`'s prefix drag updated or cancelled its value on the current pass.
+pub fn prefix_scrubbed(ctx: &egui::Context, id: egui::Id) -> bool {
+    let key = id.with(("anicraft_prefix_scrub_pass", ctx.viewport_id()));
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(key)) == Some(pass)
+}
+
+fn mark_prefix_scrub(ctx: &egui::Context, id: egui::Id) {
+    let key = id.with(("anicraft_prefix_scrub_pass", ctx.viewport_id()));
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(key, pass));
+}
+
+fn prefix_press_origin(ui: &Ui, resp: &Response, fallback: egui::Pos2) -> egui::Pos2 {
+    let from_global = ui.ctx().layer_transform_from_global(resp.layer_id);
+    let to_local = |p: egui::Pos2| from_global.map_or(p, |t| t * p);
+    let raw_origin = ui.input(|i| {
+        i.pointer.press_origin().or_else(|| {
+            i.events.iter().find_map(|e| match *e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(pos),
+                _ => None,
+            })
+        })
+    });
+    raw_origin.map(to_local).or_else(|| resp.interact_pointer_pos()).unwrap_or(fallback)
 }
 
 /// Scrub state while the pointer drags on a [`Number`] prefix area.
@@ -111,6 +140,7 @@ struct PrefixScrub {
     start: f64,
     acc: f64,
     origin: egui::Pos2,
+    last_pos: egui::Pos2,
     moved: bool,
 }
 
@@ -164,47 +194,50 @@ impl<N: Numeric> Widget for Number<'_, N> {
             // click focuses the field.
             let resp = ui.interact(label, id.with("prefix"), egui::Sense::drag() - egui::Sense::FOCUSABLE);
             let state_key = id.with("prefix_scrub");
+            let from_global = ui.ctx().layer_transform_from_global(resp.layer_id);
+            let to_local = |p: egui::Pos2| from_global.map_or(p, |t| t * p);
             if resp.hovered() && ui.is_enabled() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             if resp.drag_started_by(egui::PointerButton::Primary) {
-                let origin = resp.interact_pointer_pos().unwrap_or(label.center());
-                ui.data_mut(|d| d.insert_temp(state_key, PrefixScrub { start: old, acc: 0.0, origin, moved: false }));
+                let origin = prefix_press_origin(ui, &resp, label.center());
+                ui.data_mut(|d| d.insert_temp(state_key, PrefixScrub { start: old, acc: 0.0, origin, last_pos: origin, moved: false }));
             }
             if let Some(mut state) = ui.data(|d| d.get_temp::<PrefixScrub>(state_key)) {
                 let escaped = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                     || craft::ui::runtime::keys::with_window_intents(ui.ctx(), false, |queue| queue.take(craft::ui::runtime::keys::Intent::Cancel));
-                if escaped {
-                    shown = state.start;
-                    ui.data_mut(|d| d.remove_temp::<PrefixScrub>(state_key));
-                } else if resp.dragged_by(egui::PointerButton::Primary) {
-                    let mut first_dx = None;
-                    if !state.moved
-                        && let Some(pos) = resp.interact_pointer_pos()
-                        && pos.distance(state.origin) >= 3.0
-                    {
+                let apply_move = |state: &mut PrefixScrub, pos: egui::Pos2, shown: &mut f64| {
+                    if !state.moved && pos.distance(state.origin) >= 3.0 {
                         state.moved = true;
-                        first_dx = Some(f64::from(pos.x - state.origin.x));
                     }
-                    let dx = first_dx.unwrap_or_else(|| f64::from(resp.drag_delta().x));
-                    if state.moved && dx != 0.0 {
-                        if craft::ui::runtime::focus::is_focused(ui.ctx(), id) {
-                            ui.ctx().memory_mut(|m| {
-                                if let Some(focused) = m.focused() {
-                                    m.surrender_focus(focused);
-                                }
-                            });
-                        }
-                        let mods = ui.input(|i| i.modifiers);
-                        // Alt (fine) wins over Shift (coarse), matching Craft's ValueDrag.
-                        let scale = if mods.alt {
-                            0.1
-                        } else if mods.shift {
-                            10.0
-                        } else {
-                            1.0
-                        };
-                        state.acc += dx * self.speed * scale;
+                    if !state.moved {
+                        return false;
+                    }
+                    let dx = f64::from(pos.x - state.last_pos.x);
+                    state.last_pos = pos;
+                    if dx == 0.0 {
+                        return false;
+                    }
+                    if craft::ui::runtime::focus::is_focused(ui.ctx(), id) {
+                        ui.ctx().memory_mut(|m| {
+                            if let Some(focused) = m.focused() {
+                                m.surrender_focus(focused);
+                            }
+                        });
+                    }
+                    let mods = ui.input(|i| i.modifiers);
+                    // Alt (fine) wins over Shift (coarse), matching Craft's ValueDrag.
+                    let scale = if mods.alt {
+                        0.1
+                    } else if mods.shift {
+                        10.0
+                    } else {
+                        1.0
+                    };
+                    state.acc += dx * self.speed * scale;
+                    *shown = if state.acc.abs() <= 1e-9 {
+                        state.start
+                    } else {
                         let mut next = state.start + state.acc;
                         if let Some(range) = &self.range {
                             next = next.clamp(*range.start(), *range.end());
@@ -225,14 +258,40 @@ impl<N: Numeric> Widget for Number<'_, N> {
                                 next.clamp(*range.start(), *range.end())
                             };
                         }
-                        shown = next;
+                        next
+                    };
+                    true
+                };
+                if escaped {
+                    shown = state.start;
+                    mark_prefix_scrub(ui.ctx(), id);
+                    ui.data_mut(|d| d.remove_temp::<PrefixScrub>(state_key));
+                } else if resp.dragged_by(egui::PointerButton::Primary) {
+                    if let Some(pos) = resp.interact_pointer_pos()
+                        && apply_move(&mut state, pos, &mut shown)
+                    {
+                        mark_prefix_scrub(ui.ctx(), id);
                     }
                     ui.data_mut(|d| d.insert_temp(state_key, state));
                 } else if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                    let release_pos = ui
+                        .input(|i| {
+                            i.events.iter().rev().find_map(|e| match *e {
+                                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(pos),
+                                _ => None,
+                            })
+                        })
+                        .map(to_local)
+                        .or_else(|| resp.interact_pointer_pos());
+                    if let Some(pos) = release_pos
+                        && apply_move(&mut state, pos, &mut shown)
+                    {
+                        mark_prefix_scrub(ui.ctx(), id);
+                    }
                     ui.data_mut(|d| d.remove_temp::<PrefixScrub>(state_key));
                     if state.moved {
                         prefix_committed = true;
-                    } else if resp.interact_pointer_pos().is_none_or(|p| label.contains(p)) {
+                    } else if release_pos.is_none_or(|p| label.contains(p)) {
                         focus_from_prefix = true;
                     }
                 } else if resp.drag_stopped() || !ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary)) {
@@ -272,8 +331,9 @@ impl<N: Numeric> Widget for Number<'_, N> {
             finish_edit(&r);
         }
         if edit.events.committed().is_some() || prefix_committed {
+            let key = egui::Id::unique(("anicraft_number_commit", ui.ctx().viewport_id()));
             let pass = ui.ctx().cumulative_pass_nr();
-            ui.data_mut(|d| d.insert_temp(egui::Id::unique("anicraft_number_commit"), pass));
+            ui.data_mut(|d| d.insert_temp(key, pass));
         }
         if shown != old && shown.is_finite() {
             *self.value = N::from_f64(if N::INTEGRAL { shown.round() } else { shown });
@@ -587,5 +647,95 @@ mod tests {
         run(&mut value, -100.0..=10.6, 0, vec![egui::Event::PointerMoved(origin + egui::vec2(50.0, 0.0))], egui::Modifiers::NONE);
         assert!(value <= 10.6 + 1e-5, "rounded value stayed clamped to 10.6 (got {value})");
         run(&mut value, -100.0..=10.6, 0, vec![press(origin + egui::vec2(50.0, 0.0), false, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+    }
+
+    /// Returning a prefix drag to zero travel restores the exact starting value (even with
+    /// decimals rounded for display), and fast drags capture movement arriving on the press or
+    /// release frame.
+    #[test]
+    fn number_prefix_drag_keeps_exact_start_on_zero_travel_and_captures_fast_press_and_release() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 120.));
+        let press =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let run = |value: &mut f32, speed: f64, decimals: usize, events: Vec<egui::Event>| {
+            let (mut whole_rect, mut committed) = (egui::Rect::NOTHING, false);
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                whole_rect = ui.add(Number::new(value).prefix("max ").speed(speed).range(-360.0..=360.0).max_decimals(decimals).name("Max")).rect;
+                committed = number_committed(ui.ctx());
+            });
+            out.textures_delta.clear();
+            (whole_rect, committed)
+        };
+        let mut value = 90.4_f32;
+        let (rect, _) = run(&mut value, 0.5, 0, vec![]);
+        let origin = egui::pos2(rect.left() + 6.0, rect.center().y);
+
+        // 1. Fractional starting value (90.4 with 0 decimals): dragging inward then back to zero
+        // travel restores exact 90.4 rather than rounding to 90.
+        run(&mut value, 0.5, 0, vec![egui::Event::PointerMoved(origin), press(origin, true)]);
+        run(&mut value, 0.5, 0, vec![egui::Event::PointerMoved(origin - egui::vec2(20.0, 0.0))]);
+        assert!((value - 80.0).abs() < 1e-4, "dragged inward to 80 (got {value})");
+        run(&mut value, 0.5, 0, vec![egui::Event::PointerMoved(origin)]);
+        assert!((value - 90.4).abs() < 1e-4, "returning to start restored exact 90.4 (got {value})");
+        let (_, committed) = run(&mut value, 0.5, 0, vec![press(origin, false)]);
+        assert!(committed);
+        assert!((value - 90.4).abs() < 1e-4, "release kept exact 90.4 (got {value})");
+
+        // 2. Press + initial movement in one RawInput, then final movement + release in one frame.
+        // Craft's one-press hook splits events after a press onto the next pass, so run one empty
+        // repaint pass to deliver any held movement before checking the live value.
+        value = 10.0;
+        let mid = origin + egui::vec2(12.0, 0.0);
+        let end = origin + egui::vec2(18.0, 0.0);
+        run(&mut value, 1.0, 1, vec![egui::Event::PointerMoved(origin), press(origin, true), egui::Event::PointerMoved(mid)]);
+        run(&mut value, 1.0, 1, vec![]);
+        assert!((value - 22.0).abs() < 0.01, "press+move applied full 12 pt travel (got {value})");
+        let (_, committed) = run(&mut value, 1.0, 1, vec![egui::Event::PointerMoved(end), press(end, false)]);
+        assert!(committed, "move+release committed");
+        assert!((value - 28.0).abs() < 0.01, "move+release applied final 6 pt travel (got {value})");
+
+        // 3. Quick flick: press on frame 1, move + release on frame 2.
+        value = 10.0;
+        let flick_end = origin + egui::vec2(8.0, 0.0);
+        run(&mut value, 1.0, 1, vec![egui::Event::PointerMoved(origin), press(origin, true)]);
+        let (_, committed) = run(&mut value, 1.0, 1, vec![egui::Event::PointerMoved(flick_end), press(flick_end, false)]);
+        assert!(committed, "quick flick committed as drag");
+        assert!((value - 18.0).abs() < 0.01, "quick flick applied 8 pt travel on release (got {value})");
+
+        // 4. When press and initial movement arrive in a single unsplit egui pass, the scrub origin
+        // is the press position (not the post-movement interact_pointer_pos).
+        let raw_ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 24.0));
+        let p0 = egui::pos2(16.0, 22.0);
+        let p1 = egui::pos2(28.0, 22.0);
+        raw_ctx
+            .run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let _ = ui.interact(rect, egui::Id::unique("raw_prefix"), egui::Sense::drag() - egui::Sense::FOCUSABLE);
+            })
+            .textures_delta
+            .clear();
+        let (mut captured_origin, mut interact_pos) = (None, None);
+        raw_ctx
+            .run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(p0), press(p0, true), egui::Event::PointerMoved(p1)],
+                    ..Default::default()
+                },
+                |ui| {
+                    let r = ui.interact(rect, egui::Id::unique("raw_prefix"), egui::Sense::drag() - egui::Sense::FOCUSABLE);
+                    assert!(r.drag_started_by(egui::PointerButton::Primary));
+                    captured_origin = Some(prefix_press_origin(ui, &r, rect.center()));
+                    interact_pos = r.interact_pointer_pos();
+                },
+            )
+            .textures_delta
+            .clear();
+        assert_eq!(interact_pos, Some(p1), "interact_pointer_pos reflects post-movement position");
+        assert_eq!(captured_origin, Some(p0), "prefix_press_origin keeps the press position");
     }
 }

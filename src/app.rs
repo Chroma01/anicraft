@@ -422,6 +422,15 @@ impl PolyStarOptions {
     }
 }
 
+/// Which viewport and control opened the current live panel gesture, so switching to another
+/// field commits the previous one first and floating windows keep their own gestures open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveGesture {
+    pub viewport: egui::ViewportId,
+    /// `(widget_id, is_prefix_scrub)` for fields that track their own revertible gesture.
+    pub widget: Option<(egui::Id, bool)>,
+}
+
 pub struct App {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates: crate::updates::Updates,
@@ -642,6 +651,12 @@ pub struct App {
     pub array_panel: crate::array_panel::State,
     /// The dock's view state: a tab being dragged, where groups were drawn.
     pub dock_view: crate::dock_ui::DockView,
+    /// The viewport currently drawing panels (`ROOT` unless inside a floating OS window).
+    pub(crate) drawing_viewport: egui::ViewportId,
+    /// The owner of the currently open live panel gesture, if any.
+    pub(crate) live_gesture: Option<LiveGesture>,
+    /// Floating OS viewports drawn this frame and whether each still holds pointer/focus for a gesture.
+    pub(crate) floating_gesture_active: Vec<(egui::ViewportId, bool)>,
     /// Window › Hide Panels (F4): the arrangement to bring back, while every panel is hidden.
     pub hidden_panels: Option<crate::dock::Layout>,
     /// Window › Workspace › Manage Workspaces… (ADR 0087).
@@ -1039,6 +1054,9 @@ impl App {
             dock: prefs.workspaces.layout(),
             array_panel: Default::default(),
             dock_view: Default::default(),
+            drawing_viewport: egui::ViewportId::ROOT,
+            live_gesture: None,
+            floating_gesture_active: Vec::new(),
             manage_workspaces: Default::default(),
             me_prop: anicraft_engine::doc::Property::X,
             me_key: None,
@@ -5803,9 +5821,7 @@ impl App {
         // Close a coalesced edit (property drags) once nothing is being dragged or typed.
         // Array, plug-ins and Convert Audio to Keyframes keep their preview open until an
         // explicit exit.
-        if self.s.in_gesture() && !self.s.array_preview_active() && self.plugin_dialog.is_none() && self.audio_keys.is_none() && self.drag == Drag::None && !ctx.egui_is_using_pointer() && (ctx.memory(|m| m.focused().is_none()) || crate::interface::number_committed(&ctx)) {
-            self.s.end_gesture();
-        }
+        self.finish_live_gesture(&ctx);
 
         // A changed arrangement of the panels, into the preferences (ADR 0075).
         crate::dock_ui::save_when_settled(self, &ctx);
@@ -5836,6 +5852,38 @@ impl App {
         if self.s.revision != self.last_revision {
             self.last_revision = self.s.revision;
             ctx.request_repaint();
+        }
+    }
+
+    /// Whether the current viewport still holds a pointer drag or focused edit for a live gesture.
+    pub(crate) fn gesture_active_in(ctx: &egui::Context) -> bool {
+        ctx.egui_is_using_pointer() || (ctx.memory(|m| m.focused().is_some()) && !crate::interface::number_committed(ctx))
+    }
+
+    fn viewport_gesture_active(&self, ctx: &egui::Context, viewport: egui::ViewportId) -> bool {
+        if viewport == ctx.viewport_id() {
+            Self::gesture_active_in(ctx)
+        } else {
+            self.floating_gesture_active.iter().any(|(vp, active)| *vp == viewport && *active)
+        }
+    }
+
+    /// Closes an open panel gesture once its viewport is no longer dragging or editing a field.
+    pub(crate) fn finish_live_gesture(&mut self, ctx: &egui::Context) {
+        if !self.s.in_gesture() {
+            self.live_gesture = None;
+            return;
+        }
+        if self.s.array_preview_active() || self.plugin_dialog.is_some() || self.audio_keys.is_some() || self.drag != Drag::None {
+            return;
+        }
+        let active = match self.live_gesture {
+            Some(g) => self.viewport_gesture_active(ctx, g.viewport),
+            None => Self::gesture_active_in(ctx) || self.floating_gesture_active.iter().any(|(_, active)| *active),
+        };
+        if !active {
+            self.s.end_gesture();
+            self.live_gesture = None;
         }
     }
 }

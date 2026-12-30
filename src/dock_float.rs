@@ -18,6 +18,7 @@ use egui::{Id, Rect, Sense, Role, pos2, vec2};
 /// Draws every floating window.
 pub fn floating(app: &mut App, ctx: &egui::Context) {
     app.dock_view.drawn.retain(|d| !matches!(d.over, Over::Window(_)));
+    app.floating_gesture_active.clear();
     let pending = std::mem::take(&mut app.dock_view.pending_acts);
     if app.start.is_some() {
         return;
@@ -238,6 +239,7 @@ fn own_window(app: &mut App, ctx: &egui::Context, f: &Float, layout: &Layout, ac
             }
             crate::array_panel::history_shortcut(app, ui.ctx());
         }
+        let prev_viewport = std::mem::replace(&mut app.drawing_viewport, ui.ctx().viewport_id());
         if class == egui::ViewportClass::EmbeddedWindow {
             // egui's own stand-in, with no window system under it (tests): already in a window.
             a11y::name_own_title_bar(ui, &title);
@@ -246,9 +248,13 @@ fn own_window(app: &mut App, ctx: &egui::Context, f: &Float, layout: &Layout, ac
             let frame = egui::Frame::NONE.fill(T.panel).inner_margin(egui::Margin::same(6));
             egui::CentralPanel::default().frame(frame).show(ui, |ui| float_body(app, ui, f, layout, false, acts));
         }
+        app.drawing_viewport = prev_viewport;
         if class != egui::ViewportClass::EmbeddedWindow {
             app.array_panel.finish_edit(ui.ctx());
             crate::array_panel::remember_text_focus(ui.ctx());
+        }
+        if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+            app.floating_gesture_active.push((ui.ctx().viewport_id(), App::gesture_active_in(ui.ctx())));
         }
         // The app's shortcuts with Ctrl (⌘) or Alt still work over it (Undo, Save, Test Movie),
         // unless a text field has the keyboard.

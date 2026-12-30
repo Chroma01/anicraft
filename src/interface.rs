@@ -161,7 +161,7 @@ fn library_theme(t: Tokens) -> Option<craft::theme::ThemeDef> {
 mod controls;
 pub use controls::{Action, EditorUi, Picker, caption, error_notice, hang, hung, radio, radio_group};
 mod fields;
-pub use fields::{Input, LIVE_EDITS, Number, edit_ended, entered, escaped, number_committed};
+pub use fields::{Input, LIVE_EDITS, Number, edit_ended, entered, escaped, number_committed, prefix_scrubbed};
 
 pub fn context_menu_was_open(ui: &egui::Ui, id: Id) -> bool {
     let pass = ui.ctx().cumulative_pass_nr();
