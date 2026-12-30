@@ -595,8 +595,14 @@ fn range_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, r: FrameRange) 
             return;
         }
         let last = total.saturating_sub(1);
-        let mut to = r.to.unwrap_or(last).min(last) + 1;
-        let mut from = r.from.unwrap_or(0).min(last).min(to.saturating_sub(1)) + 1;
+        let next_to = r.to.map(|v| v.min(last));
+        let to_end = next_to.unwrap_or(last);
+        let next_from = r.from.map(|v| v.min(to_end));
+        if next_from != r.from || next_to != r.to {
+            app.run("publish.settings_set", json!({"format": f.key(), "from": next_from, "to": next_to}));
+        }
+        let mut to = to_end + 1;
+        let mut from = next_from.unwrap_or(0).min(to_end) + 1;
         if ui.add(crate::interface::Number::new(&mut from).range(1..=to.max(1)).speed(0.2).name(tr!("First frame"))).changed() {
             set(app, f, "from", json!(from - 1), true);
         }
@@ -609,7 +615,11 @@ fn range_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, r: FrameRange) 
 
 fn frame_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, frame: u32) {
     let total = app.s.doc.frame_count();
-    let mut shown = frame.min(total.saturating_sub(1)) + 1;
+    let clamped = frame.min(total.saturating_sub(1));
+    if clamped != frame {
+        set(app, f, "frame", json!(clamped), false);
+    }
+    let mut shown = clamped + 1;
     form_row(ui, FORM_LABEL_DIALOG, tr!("Frame"), |ui| {
         if ui.add(crate::interface::Number::new(&mut shown).range(1..=total.max(1)).speed(0.2).name(tr!("Frame to publish"))).changed() {
             set(app, f, "frame", json!(shown - 1), true);
@@ -1294,8 +1304,9 @@ mod tests {
         assert_eq!(app.s.doc.publish.video.encoding.h264_profile, Some(VideoProfile::Baseline), "the chosen profile is stored");
     }
 
-    /// When a movie is shortened below a stored publish range (e.g. 1..100 shortened to 60 frames),
-    /// Publish Settings clamps both ends to the movie's frame count before showing them.
+    /// When a movie is shortened below a stored publish range (e.g. 1..100 shortened to 60 frames)
+    /// or below a stored single frame, Publish Settings clamps both the displayed and stored values
+    /// via `publish.settings_set` in one command.
     #[test]
     fn publish_range_clamps_last_frame_when_movie_is_shortened() {
         let ctx = egui::Context::default();
@@ -1303,11 +1314,13 @@ mod tests {
         crate::interface::install(&ctx);
         crate::theme::apply(&ctx);
         let mut app = App::with_context(&ctx, Session::new(sample::demo()), Some(std::path::PathBuf::from("unused.png")));
-        // Extend the movie to 100 frames and set a 1..100 GIF publish range.
+        // Extend the movie to 100 frames and set a 1..100 GIF range, a 71..100 APNG range, and PNG frame 100.
         app.run("timeline.goto", json!({"frame": 99}));
         app.run("timeline.insert_keyframe", json!({}));
         assert_eq!(app.s.doc.frame_count(), 100);
         app.run("publish.settings_set", json!({"format": "gif", "enabled": true, "from": 0, "to": 99}));
+        app.run("publish.settings_set", json!({"format": "apng", "enabled": true, "from": 70, "to": 99}));
+        app.run("publish.settings_set", json!({"format": "png", "enabled": true, "frame": 99}));
         // Shorten the movie back to 60 frames (removing frames 60..100).
         for _ in 0..40 {
             app.run("timeline.goto", json!({"frame": 60}));
@@ -1315,16 +1328,37 @@ mod tests {
         }
         assert_eq!(app.s.doc.frame_count(), 60);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 1200.0));
-        let mut nodes = Vec::new();
-        for _ in 0..3 {
-            crate::interface::before_input(&ctx, 1.0);
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| options(&mut app, ui, PublishFormat::Gif));
-            out.textures_delta.clear();
-            nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
-        }
-        let first = nodes.iter().find(|(_, n)| n.label() == Some("First frame") && n.numeric_value().is_some()).expect("First frame");
-        let last = nodes.iter().find(|(_, n)| n.label() == Some("Last frame") && n.numeric_value().is_some()).expect("Last frame");
+        let draw = |app: &mut App, fmt: PublishFormat| {
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                crate::interface::before_input(&ctx, 1.0);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| options(app, ui, fmt));
+                out.textures_delta.clear();
+                nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            }
+            nodes
+        };
+        let undo_before = app.s.history().undo_len();
+        let gif_nodes = draw(&mut app, PublishFormat::Gif);
+        let first = gif_nodes.iter().find(|(_, n)| n.label() == Some("First frame") && n.numeric_value().is_some()).expect("First frame");
+        let last = gif_nodes.iter().find(|(_, n)| n.label() == Some("Last frame") && n.numeric_value().is_some()).expect("Last frame");
         assert_eq!(first.1.numeric_value(), Some(1.0), "first frame stays 1");
         assert_eq!(last.1.numeric_value(), Some(60.0), "last frame is clamped to the 60-frame movie");
+        assert_eq!(app.s.doc.publish.gif.range, FrameRange { from: Some(0), to: Some(59) }, "stored GIF range is synced to 1..60");
+        assert_eq!(app.s.history().undo_len(), undo_before + 1, "clamping both ends ran once in one command");
+        // Both ends past the movie length clamp together in one command.
+        let undo_before = app.s.history().undo_len();
+        let apng_nodes = draw(&mut app, PublishFormat::Apng);
+        let first = apng_nodes.iter().find(|(_, n)| n.label() == Some("First frame") && n.numeric_value().is_some()).expect("First frame");
+        let last = apng_nodes.iter().find(|(_, n)| n.label() == Some("Last frame") && n.numeric_value().is_some()).expect("Last frame");
+        assert_eq!(first.1.numeric_value(), Some(60.0));
+        assert_eq!(last.1.numeric_value(), Some(60.0));
+        assert_eq!(app.s.doc.publish.apng.range, FrameRange { from: Some(59), to: Some(59) }, "stored APNG range clamped both ends");
+        assert_eq!(app.s.history().undo_len(), undo_before + 1, "clamping both ends used one command");
+        // Single-frame formats ("Frame to publish") also sync the stored frame.
+        let png_nodes = draw(&mut app, PublishFormat::Png);
+        let frame = png_nodes.iter().find(|(_, n)| n.label() == Some("Frame to publish") && n.numeric_value().is_some()).expect("Frame to publish");
+        assert_eq!(frame.1.numeric_value(), Some(60.0));
+        assert_eq!(app.s.doc.publish.png.frame, 59, "stored PNG frame is synced to 60 (0-based 59)");
     }
 }
