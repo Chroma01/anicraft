@@ -2025,7 +2025,7 @@ fn instance_header(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
 fn instance_name_row(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::Element) {
     let mut name = e.name.clone();
     row_prose(ui, tr!("Instance name"), |ui| {
-        let r = ui.add(crate::interface::Input::new(&mut name).id_salt(("prop_instance_name", e.id.0)).desired_width(crate::theme::fit(ui, 150.0)).hint_text(tr!("instance name")).name(tr!("Instance name")));
+        let r = ui.add(crate::interface::Input::new(&mut name).persistent_id(("prop_instance_name", e.id.0)).desired_width(crate::theme::fit(ui, 150.0)).hint_text(tr!("instance name")).name(tr!("Instance name")));
         if r.on_hover_text(tr!("The name actions use to address it (letters, digits and _)")).changed() {
             live(app, tr_noop!("Instance name"), "instance.set_name", json!({"element": e.id.0, "name": name}));
         }

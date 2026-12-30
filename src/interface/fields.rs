@@ -195,7 +195,7 @@ pub struct Input<'a> {
     field: TextField<'a>,
     width: f32,
     height: Option<f32>,
-    salt: Option<egui::IdSalt>,
+    key: Option<egui::IdSalt>,
 }
 
 impl<'a> Input<'a> {
@@ -204,12 +204,12 @@ impl<'a> Input<'a> {
             field: TextField::new("", Bind::bound(value)).look(craft::ui::text::FieldLook::Quiet).limit(None).keeps_on_escape().submits(),
             width: f32::INFINITY,
             height: None,
-            salt: None,
+            key: None,
         }
     }
     /// A stable identity, so focus and the edit in progress survive the row being rebuilt.
-    pub fn id_salt(mut self, salt: impl egui::AsIdSalt) -> Self {
-        self.salt = Some(egui::IdSalt::new(salt));
+    pub fn persistent_id(mut self, key: impl egui::AsIdSalt) -> Self {
+        self.key = Some(egui::IdSalt::new(key));
         self
     }
     /// Give the editor the keyboard as it opens, before Craft processes the first edit.
@@ -276,7 +276,7 @@ impl Widget for Input<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let width = self.width.min(ui.available_width()).max(ui.spacing().interact_size.x);
         let (auto, rect) = ui.allocate_space(egui::vec2(width, self.height.unwrap_or(ui.spacing().interact_size.y)));
-        let id = self.salt.map_or(auto, |salt| ui.make_persistent_id(salt));
+        let id = self.key.map_or(auto, |key| ui.make_persistent_id(key));
         let edit = self.field.id(id).show_at(ui, rect);
         let mut response = edit.response;
         if edit.events.landed().is_some() {
@@ -362,7 +362,7 @@ mod tests {
                 for i in 0..before {
                     ui.label(format!("row {i}"));
                 }
-                salted.push(ui.add(Input::new(&mut text).id_salt(("layer", 7)).name("Layer name")).id);
+                salted.push(ui.add(Input::new(&mut text).persistent_id(("layer", 7)).name("Layer name")).id);
                 auto.push(ui.add(Input::new(&mut text).name("Layer name")).id);
             });
             out.textures_delta.clear();

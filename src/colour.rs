@@ -477,7 +477,7 @@ fn hex_field(ui: &mut egui::Ui, popup: Id, c: &[u8; 4], shown: [u8; 4], alpha: b
     // The Data face (monospace 12) is Craft's mono run at the app's `typography.mono.size`, as the zoom field's.
     let field = crate::interface::Input::new(&mut s)
         .mono()
-        .id_salt("hex")
+        .persistent_id("hex")
         .desired_width(if alpha { 86.0 } else { 66.0 })
         .char_limit(10)
         .name(tr!("Hex colour"));
