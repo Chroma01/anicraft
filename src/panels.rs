@@ -2311,7 +2311,8 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
         .response
         .set_name(&of.name(tr!("Add filter")));
         let pr = crate::timeline::icon_button(ui, &of.name(tr!("Filter presets: apply, save, rename, delete, import, export")), None, Icon::Folder);
-        egui::Popup::menu(&pr).id(of.id(egui::Id::unique("anicraft.filters.presets"))).show(|ui| {
+        // Keep both menus tied to their buttons. The same filters can appear in a second Properties view.
+        egui::Popup::menu(&pr).show(|ui| {
             // The built-in presets the menu lists, then your own.
             let shown: Vec<&(&'static str, String, bool)> = builtin.iter().filter(|b| b.2).collect();
             if !shown.is_empty() {
@@ -2375,7 +2376,7 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
             }
         });
         let more = crate::timeline::icon_button(ui, &of.name(tr!("Filter options: copy, paste, enable, disable, remove")), None, Icon::Ellipsis);
-        egui::Popup::menu(&more).id(of.id(egui::Id::unique("anicraft.filters.menu"))).show(|ui| {
+        egui::Popup::menu(&more).show(|ui| {
             if ui.add_enabled(n > 0, crate::interface::Action::new(tr!("Copy All Filters"))).clicked() {
                 act = Some(FilterAct::Copy(None));
             }
@@ -4117,6 +4118,44 @@ pub(crate) fn library(app: &mut App, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Properties can be drawn in its dock and in a floating window during the same pass.
+    /// Opening a menu in one copy must not create a second set of commands in the other.
+    #[test]
+    fn filter_menus_belong_to_the_properties_view_that_opened_them() {
+        use egui::Event;
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+
+        for (opener, command) in [("Filter options:", "Copy All Filters"), ("Filter presets:", "Import Presets…")] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+            let mut frame = |events: Vec<Event>| {
+                let input =
+                    egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0))), events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    for view in ["docked", "floating"] {
+                        ui.push_id(view, |ui| filter_rows(&mut app, ui, &[], false, EffectOf::Selection));
+                    }
+                });
+                output.textures_delta.clear();
+                output.platform_output.accesskit_update.expect("accessible properties").nodes
+            };
+            frame(Vec::new());
+            let nodes = frame(Vec::new());
+            let buttons: Vec<_> = nodes.iter().filter(|(_, node)| node.label().is_some_and(|s| s.starts_with(opener))).map(|(id, _)| *id).collect();
+            assert_eq!(buttons.len(), 2, "one {opener} button per view");
+            let press = Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: buttons[0],
+                data: None,
+            });
+            frame(vec![press]);
+            let open = frame(Vec::new());
+            assert_eq!(open.iter().filter(|(_, n)| n.label() == Some(command)).count(), 1, "{command} belongs to one menu");
+        }
+    }
 
     /// H2: the Embed field's Add opens a Craft menu; Home, Down and Enter add the lowercase set once, as one undo step.
     #[test]
