@@ -389,3 +389,32 @@ fn enter_answers_only_once_the_question_is_shown_and_not_from_the_check_box() {
     let _ = frame_with(&ctx, &mut app, press(Key::Enter));
     assert!(!sequence_import::is_asking(&app), "Enter imports the entire sequence");
 }
+
+/// Each answer is a button named by its label, and Enter on a focused one gives that answer
+/// instead of the default (the entire sequence).
+#[test]
+fn enter_on_a_focused_answer_button_gives_that_answer() {
+    let d = temp_dir("focused-answer");
+    for n in 1..=3 {
+        png(&d.0, &format!("f{n}.png"), n);
+    }
+    let (ctx, mut app) = new_app();
+    let layers = app.s.timeline().layers.len();
+    pick_via_dialog(&ctx, &mut app, "file.import", &d.0.join("f2.png"));
+    assert!(until(&ctx, &mut app, sequence_import::is_asking), "reaches Ask");
+    ctx.enable_accesskit();
+    frames(&ctx, &mut app, 2);
+    let update = frame_with(&ctx, &mut app, vec![]).platform_output.accesskit_update.unwrap();
+    let button = |name: &str| update.nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(name)).map(|(id, _)| *id);
+    for name in ["Import entire sequence", "Import from this image", "Import only this image"] {
+        assert!(button(name).is_some(), "{name} is a button");
+    }
+    let target_node = button("Cancel").expect("Cancel is a button");
+    let focus = ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node, data: None };
+    let _ = frame_with(&ctx, &mut app, vec![Event::AccessKitActionRequest(focus)]);
+    let _ = frame_with(&ctx, &mut app, vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    frames(&ctx, &mut app, 2);
+    assert!(app.sequence_import.is_none(), "Enter on Cancel closes the window");
+    assert_eq!(app.s.timeline().layers.len(), layers, "and imports nothing");
+    assert!(!app.s.can_undo());
+}
