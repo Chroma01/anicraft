@@ -1157,10 +1157,12 @@ mod tests {
         assert!(app.playing, "Enter on the focused stage plays");
     }
 
-    /// Presses `key` and lets a frame pass for focus to settle. Returns the last frame's tree.
+    /// Presses and releases `key`, letting a frame pass for focus to settle. Returns the last frame's tree.
     fn key(ctx: &egui::Context, app: &mut App, key: egui::Key, modifiers: egui::Modifiers) -> Option<TreeUpdate> {
         frame(ctx, app, press(key, modifiers));
-        frame(ctx, app, input(1.0)).platform_output.accesskit_update
+        let mut release = input(1.0);
+        release.events.push(egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
+        frame(ctx, app, release).platform_output.accesskit_update
     }
 
     fn focus_stage(ctx: &egui::Context, app: &mut App) {
