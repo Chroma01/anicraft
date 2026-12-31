@@ -1215,9 +1215,9 @@ pub fn form_note(ui: &mut egui::Ui, label_w: f32, note: impl Into<egui::WidgetTe
     });
 }
 
-pub fn selectable_note(ui: &mut egui::Ui, label_w: f32, role: Type, value: impl AsRef<str>, ink: Color32) {
+pub fn selectable_note(ui: &mut egui::Ui, label_w: f32, role: Type, value: impl AsRef<str>, tone: crate::interface::TextTone) {
     note_row(ui, label_w, |ui| {
-        crate::interface::selectable_caption(ui, role, value, ink, egui::TextWrapMode::Wrap);
+        crate::interface::selectable_caption(ui, role, value, tone, egui::TextWrapMode::Wrap);
     });
 }
 

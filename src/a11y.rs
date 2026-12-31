@@ -310,7 +310,7 @@ pub enum Keyboard {
 
 pub fn keyboard(ctx: &egui::Context) -> Keyboard {
     let Some(id) = ctx.memory(|m| m.focused()) else { return Keyboard::App };
-    if ctx.text_edit_focused() {
+    if crate::interface::editing_text(ctx) {
         return Keyboard::Text;
     }
     if [Region::Stage, Region::Timeline].into_iter().any(|r| anchor_of(ctx, r).is_some_and(|a| a.id == id)) {

@@ -253,9 +253,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         if let Some((path, missing)) = &video {
             form_row(ui, FORM_LABEL_DIALOG, tr!("Reference video"), |ui| {
                 ui.vertical(|ui| {
-                    crate::interface::selectable_caption(ui, Type::Data, path.as_str(), T.text, egui::TextWrapMode::Truncate).on_hover_text(path.as_str());
+                    crate::interface::selectable_caption(ui, Type::Data, path.as_str(), crate::interface::TextTone::Normal, egui::TextWrapMode::Truncate).on_hover_text(path.as_str());
                     if *missing {
-                        ui.selectable_caption(Type::Caption, tr!("This file is missing. Relink it to show the video again."), T.error);
+                        ui.selectable_caption(Type::Caption, tr!("This file is missing. Relink it to show the video again."), crate::interface::TextTone::Error);
                     }
                     ui.horizontal(|ui| {
                         if ui.action(tr!("Relink…")).on_hover_text(tr!("Choose the video file again: where it moved to, or another video")).clicked() {

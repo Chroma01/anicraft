@@ -207,8 +207,8 @@ impl Updates {
                 .default_width(440.0)
                 .max_width((ctx.content_rect().width() - 32.0).max(160.0))
                 .show(ctx, |ui| {
-                    ui.selectable_caption(crate::theme::Type::Body, tr!("AniCraft {version}", version = VERSION), crate::theme::T.text);
-                    ui.selectable_caption(crate::theme::Type::Body, &self.message, crate::theme::T.text);
+                    ui.selectable_caption(crate::theme::Type::Body, tr!("AniCraft {version}", version = VERSION), crate::interface::TextTone::Normal);
+                    ui.selectable_caption(crate::theme::Type::Body, &self.message, crate::interface::TextTone::Normal);
                     if !safe_to_install && self.release.is_some() {
                         ui.caption(tr!("Save your work and stop running tasks before installing an update."));
                     }

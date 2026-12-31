@@ -251,7 +251,7 @@ fn card(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context, i: usize, e: &ani
             if missing || e.pinned {
                 crate::interface::caption(ui, text(Type::Caption, note).color(T.text_dim).into(), egui::TextWrapMode::Truncate);
             } else {
-                crate::interface::selectable_caption(ui, Type::Path, note, T.text_dim, egui::TextWrapMode::Truncate);
+                crate::interface::selectable_caption(ui, Type::Path, note, crate::interface::TextTone::Muted, egui::TextWrapMode::Truncate);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if missing {

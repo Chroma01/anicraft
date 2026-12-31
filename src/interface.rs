@@ -158,9 +158,31 @@ fn library_theme(t: Tokens) -> Option<craft::theme::ThemeDef> {
 }
 
 mod controls;
-pub use controls::{Action, EditorUi, Picker, caption, disabled_radio_reason, error_notice, hang, hung, radio, radio_group, selectable_caption};
+pub use controls::{
+    Action, EditorUi, Picker, TextTone, caption, disabled_radio_reason, error_notice, hang, hung, radio, radio_group, selectable_caption,
+};
 mod fields;
 pub use fields::{Input, LIVE_EDITS, Number, edit_ended, entered, escaped, number_committed, prefix_scrubbed};
+
+/// Whether keyboard focus is on a read-only selectable text stop (such as
+/// `SelectableText` or `Notice`), which accepts Copy, Select All and caret
+/// movement without editing text.
+pub fn read_only_text_focused(ctx: &Context) -> bool {
+    craft::ui::runtime::focus::focused_rec(ctx).is_some_and(|rec| rec.stop.press_only && !rec.stop.host)
+}
+
+/// Whether an editable text widget holds keyboard focus in this viewport.
+/// Read-only selectable captions do not count as text fields so editor
+/// shortcuts and single-Escape cancellation stay active.
+pub fn editing_text(ctx: &Context) -> bool {
+    ctx.text_edit_focused() && !read_only_text_focused(ctx)
+}
+
+/// Whether `key` is a caret or selection navigation key that stays with a
+/// focused read-only selectable text stop rather than firing editor shortcuts.
+pub fn is_caret_key(key: egui::Key) -> bool {
+    matches!(key, egui::Key::Home | egui::Key::End | egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown)
+}
 
 pub fn context_menu_was_open(ui: &egui::Ui, id: Id) -> bool {
     let pass = ui.ctx().cumulative_pass_nr();
@@ -205,6 +227,22 @@ impl egui::plugin::Plugin for HostNavigation {
 
     fn input_hook(&mut self, ctx: &Context, raw: &mut egui::RawInput) {
         use egui::{Event, FocusDirection, Key};
+        // A focused read-only selectable text stop registers under OwnerClass::Text so
+        // Copy, Select All and caret keys stay with it. Drop typed Text events before
+        // Craft runs so paired letter presses (Key + Text) are not withdrawn as typing
+        // into the read-only text and still reach editor shortcuts.
+        let read_only_key = Id::unique(("anicraft_read_only_text_focus", raw.viewport_id));
+        if ctx.data(|d| d.get_temp::<bool>(read_only_key)).unwrap_or(false) {
+            let mut focus_moved = false;
+            raw.events.retain(|event| match event {
+                Event::PointerButton { pressed: true, .. } | Event::Key { key: Key::Tab, pressed: true, .. } | Event::AccessKitActionRequest(_) => {
+                    focus_moved = true;
+                    true
+                }
+                Event::Text(_) if !focus_moved => false,
+                _ => true,
+            });
+        }
         let popup = egui::Popup::is_any_open(ctx);
         if !popup && ctx.memory(|m| m.top_modal_layer().is_none()) {
             return;
@@ -326,6 +364,19 @@ impl egui::plugin::Plugin for EditorKeys {
                 }
             });
         }
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx();
+        let key = Id::unique(("anicraft_read_only_text_focus", ctx.viewport_id()));
+        let read_only = read_only_text_focused(ctx);
+        ctx.data_mut(|d| {
+            if read_only {
+                d.insert_temp(key, true);
+            } else {
+                d.remove_temp::<bool>(key);
+            }
+        });
     }
 }
 

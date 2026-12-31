@@ -343,7 +343,7 @@ fn script_status(ui: &mut egui::Ui, src: &SourceScript, links: &[anicraft_engine
         Ok(_) => links,
         Err(problems) => problems.as_slice(),
     };
-    ui.selectable_caption(Type::Body, trn!("Doesn't run: {n} problem", "Doesn't run: {n} problems", problems.len()), T.error);
+    ui.selectable_caption(Type::Body, trn!("Doesn't run: {n} problem", "Doesn't run: {n} problems", problems.len()), crate::interface::TextTone::Error);
     // A few rows tall, so the code stays in view however many there are.
     egui::ScrollArea::vertical().id_salt("act_script_problems").max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
         for p in problems {
@@ -563,7 +563,7 @@ fn plugin_rows(app: &mut App, ui: &mut egui::Ui, base: &Value, id: &str, entry: 
         });
     });
     if installed.is_none() {
-        ui.selectable_caption(Type::Caption, tr!("“{id}” isn't installed here: Test Movie says so and plays on.", id = id), T.error);
+        ui.selectable_caption(Type::Caption, tr!("“{id}” isn't installed here: Test Movie says so and plays on.", id = id), crate::interface::TextTone::Error);
     }
     ui.caption(text(Type::Caption, tr!("The plug-in runs each time the playhead enters this keyframe, reads where the movie is, and sends actions back. It can't change the document.")));
     if let Some((pid, e)) = pick {

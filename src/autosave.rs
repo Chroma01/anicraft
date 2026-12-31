@@ -536,7 +536,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                             ui.caption(text(Type::Caption, detail));
                             match &e.meta.original {
                                 Some(o) => {
-                                    ui.selectable_caption(Type::Path, o.display().to_string(), T.text_faint);
+                                    ui.selectable_caption(Type::Path, o.display().to_string(), crate::interface::TextTone::Faint);
                                 }
                                 None => {
                                     ui.caption(text(Type::Caption, tr!("Never saved")));

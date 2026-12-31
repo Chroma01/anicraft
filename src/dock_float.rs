@@ -165,7 +165,7 @@ fn inside(app: &mut App, ctx: &egui::Context, f: &Float, layout: &Layout, acts: 
 }
 
 pub(crate) fn tools_shortcut(app: &mut App, ui: &egui::Ui, shortcuts: &[(egui::Modifiers, egui::Key, &'static str)]) {
-    if app.s.array_preview_active() || !ui.input(|i| i.focused) || ui.ctx().text_edit_focused() {
+    if app.s.array_preview_active() || !ui.input(|i| i.focused) || crate::interface::editing_text(ui.ctx()) {
         return;
     }
     let reserved = app.tool_flyout.reserved_shortcuts(ui.ctx());
@@ -258,10 +258,22 @@ fn own_window(app: &mut App, ctx: &egui::Context, f: &Float, layout: &Layout, ac
         }
         // The app's shortcuts with Ctrl (⌘) or Alt still work over it (Undo, Save, Test Movie),
         // unless a text field has the keyboard.
-        let commands: Vec<&'static str> = if app.stagger.is_some() || ui.ctx().text_edit_focused() {
+        let read_only_text = crate::interface::read_only_text_focused(ui.ctx());
+        let commands: Vec<&'static str> = if app.stagger.is_some() || crate::interface::editing_text(ui.ctx()) {
             Vec::new()
         } else {
-            ui.input_mut(|i| shortcuts.iter().filter(|(m, _, id)| (m.command || m.ctrl || m.alt) && !id.starts_with("view.") && !id.starts_with("tool.")).filter_map(|(m, k, id)| i.consume_key(*m, *k).then_some(*id)).collect())
+            ui.input_mut(|i| {
+                shortcuts
+                    .iter()
+                    .filter(|(m, k, id)| {
+                        (m.command || m.ctrl || m.alt)
+                            && !id.starts_with("view.")
+                            && !id.starts_with("tool.")
+                            && !(read_only_text && crate::interface::is_caret_key(*k))
+                    })
+                    .filter_map(|(m, k, id)| i.consume_key(*m, *k).then_some(*id))
+                    .collect()
+            })
         };
         (close, commands)
     });

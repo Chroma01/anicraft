@@ -39,10 +39,12 @@ pub fn depth_row(app: &mut App, ui: &mut egui::Ui, layer: &Layer, frame: u32) {
     let mut depth = layer.depth_at(frame);
     ui.horizontal(|ui| {
         ui.add_sized(vec2(84.0, TARGET * 0.8), egui::Label::new(text(Type::Label, tr!("Depth"))));
-        let r = ui.add(crate::interface::Number::new(&mut depth).suffix(" px").speed(2.0).range(MIN_DEPTH..=MAX_DEPTH).max_decimals(0).name(tr!("Layer depth")));
-        if r.on_hover_text(tr!("How far behind the stage this layer is: through the camera a deeper layer moves and zooms less, and draws behind nearer ones. Negative is in front.")).changed() {
-            crate::panels::live(app, tr_noop!("Layer Depth"), "layer.set_depth", json!({"layer": layer.id.0, "depth": depth}));
-        }
+        let r = ui
+            .add(crate::interface::Number::new(&mut depth).suffix(" px").speed(2.0).range(MIN_DEPTH..=MAX_DEPTH).max_decimals(0).name(tr!("Layer depth")))
+            .on_hover_text(tr!("How far behind the stage this layer is: through the camera a deeper layer moves and zooms less, and draws behind nearer ones. Negative is in front."));
+        crate::panels::transform_fields(app, &[&r], tr_noop!("Layer Depth"), |app| {
+            app.run("layer.set_depth", json!({"layer": layer.id.0, "depth": depth}));
+        });
         key_button(app, ui, layer, frame);
     });
     let mut attached = layer.attached;
@@ -127,9 +129,10 @@ fn layer_row(app: &mut App, ui: &mut egui::Ui, layer: &Layer, frame: u32) {
             }
             key_button(app, ui, layer, frame);
             let mut v = depth;
-            if ui.add(crate::interface::Number::new(&mut v).suffix(" px").speed(2.0).range(MIN_DEPTH..=MAX_DEPTH).max_decimals(0).name(&label)).changed() {
-                crate::panels::live(app, tr_noop!("Layer Depth"), "layer.set_depth", json!({"layer": layer.id.0, "depth": v}));
-            }
+            let r = ui.add(crate::interface::Number::new(&mut v).suffix(" px").speed(2.0).range(MIN_DEPTH..=MAX_DEPTH).max_decimals(0).name(&label));
+            crate::panels::transform_fields(app, &[&r], tr_noop!("Layer Depth"), |app| {
+                app.run("layer.set_depth", json!({"layer": layer.id.0, "depth": v}));
+            });
         });
     });
     // Second line: the track, the panel's width. Drag the handle (or click on the track).
@@ -226,5 +229,74 @@ mod tests {
         click(&ctx, &mut app);
         click(&ctx, &mut app);
         assert_eq!(attached(&app), Some(false), "a second click detaches it");
+    }
+
+    #[test]
+    fn escape_during_depth_scrub_between_depth_keys_leaves_no_key_or_undo_step() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+        let layer_id = app.s.layer;
+        let layer_name = app.s.timeline().layer(layer_id).unwrap().name.clone();
+        app.run("camera.add", json!({}));
+        app.run("timeline.insert_frame", json!({"count": 19}));
+        // Depth keys on frames 1 and 20 (indices 0 and 19); scrub at frame 10 (index 9).
+        app.run("layer.set_depth", json!({"layer": layer_id.0, "depth": 0.0, "key": true, "frame": 0}));
+        app.run("layer.set_depth", json!({"layer": layer_id.0, "depth": 200.0, "key": true, "frame": 19}));
+        app.s.set_frame(9);
+
+        let has_key_at_9 = |app: &App| app.s.timeline().layer(layer_id).unwrap().depth_keys.iter().any(|k| k.frame == 9);
+        assert!(!has_key_at_9(&app), "frame 10 starts between depth keys without its own key");
+        let before = app.s.doc.clone();
+        let undo = app.s.history().undo_len();
+
+        let press = |pos, pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE };
+        let escape = || {
+            vec![
+                Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                Event::Key { key: Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ]
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 600.0));
+        let panel_label = tr!("Depth of {layer}", layer = layer_name).to_string();
+        for (in_panel, field_name) in [(false, "Layer depth".to_string()), (true, panel_label)] {
+            let draw = |app: &mut App, events: Vec<Event>| {
+                crate::interface::before_input(&ctx, 1.0);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    if in_panel {
+                        panel(app, ui);
+                    } else {
+                        let layer = app.s.timeline().layer(layer_id).unwrap().clone();
+                        let frame = app.s.frame;
+                        depth_row(app, ui, &layer, frame);
+                    }
+                });
+                out.textures_delta.clear();
+                app.finish_live_gesture(&ctx);
+                out.platform_output.accesskit_update.unwrap().nodes
+            };
+            draw(&mut app, vec![]);
+            let nodes = draw(&mut app, vec![]);
+            let b = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(field_name.as_str()) && n.role() == egui::accesskit::Role::SpinButton)
+                .or_else(|| nodes.iter().find(|(_, n)| n.label() == Some(field_name.as_str())))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing {field_name}"));
+            let at = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            let end = at + vec2(60.0, 0.0);
+            draw(&mut app, vec![Event::PointerMoved(at), press(at, true)]);
+            draw(&mut app, vec![Event::PointerMoved(at + vec2(30.0, 0.0))]);
+            draw(&mut app, vec![Event::PointerMoved(end)]);
+            assert!(has_key_at_9(&app), "{field_name} inserted a live depth key on frame 10");
+            draw(&mut app, escape());
+            draw(&mut app, vec![press(end, false)]);
+            draw(&mut app, vec![]);
+            assert!(!has_key_at_9(&app), "{field_name} removed the depth key on frame 10 after Escape");
+            assert_eq!(app.s.doc, before, "{field_name} restored the document on Escape");
+            assert_eq!(app.s.history().undo_len(), undo, "{field_name} left no undo step on Escape");
+            assert!(!app.s.in_gesture(), "{field_name} closed its gesture on Escape");
+        }
     }
 }

@@ -4990,9 +4990,13 @@ impl App {
         let (mut frame_step, mut layer_step, mut layer_extend) = (0i64, 0i64, 0i64);
         // Read popup focus before borrowing input mutably.
         let reserved = self.tool_flyout.reserved_shortcuts(ctx);
+        let read_only_text = control && crate::interface::read_only_text_focused(ctx);
         ctx.input_mut(|i| {
             for (m, k, id) in &self.shortcuts {
                 if stop_has_focus && !m.any() && matches!(k, Key::Delete | Key::Backspace) {
+                    continue;
+                }
+                if read_only_text && crate::interface::is_caret_key(*k) {
                     continue;
                 }
                 if crate::tool_flyouts::consume_shortcut(i, *m, *k, &reserved) {
@@ -5244,7 +5248,7 @@ impl App {
             egui::Grid::new("files").num_columns(3).spacing([10.0, 6.0]).striped(true).show(ui, |ui| {
                 for (label, path) in &entries {
                     ui.caption(theme::text(theme::Type::Body, *label).strong());
-                    ui.selectable_caption(theme::Type::Path, path.display().to_string(), if path.exists() { T.text } else { T.text_faint });
+                    ui.selectable_caption(theme::Type::Path, path.display().to_string(), if path.exists() { crate::interface::TextTone::Normal } else { crate::interface::TextTone::Faint });
                     if ui.add_enabled(path.exists(), crate::interface::Action::new(tr!("Open"))).named(&tr!("Open {label}", label = label)).clicked() {
                         opened = Some(open_in_system(path));
                     }
@@ -5252,7 +5256,7 @@ impl App {
                 }
                 let doc = self.s.path.as_ref().map_or_else(|| tr!("not saved yet (File › Save)").to_string(), |p| p.display().to_string());
                 ui.caption(theme::text(theme::Type::Body, tr!("Current document")).strong());
-                ui.selectable_caption(theme::Type::Path, doc, T.text);
+                ui.selectable_caption(theme::Type::Path, doc, crate::interface::TextTone::Normal);
                 ui.end_row();
             });
             ui.add_space(4.0);

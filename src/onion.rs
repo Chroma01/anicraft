@@ -538,8 +538,8 @@ pub fn context_menu(app: &mut App, ui: &mut egui::Ui) {
     }
     if selected {
         ui.rule();
-        // Craft submenu rows on egui's menu stack, as the selection menu's Transform and Align (stage.rs): hover, the
-        // arrow keys and close-on-pick behave as the egui submenus did.
+        // Craft submenu rows on egui's menu stack, matching the selection menu's Transform and Align (stage.rs) for
+        // hover, arrow-key navigation and close-on-pick behaviour.
         ui.submenu(tr!("Transform"), |ui| {
             for id in ["modify.rotate_cw", "modify.rotate_ccw", "modify.flip_h", "modify.flip_v"] {
                 crate::menus::cmd_item(app, ui, id);

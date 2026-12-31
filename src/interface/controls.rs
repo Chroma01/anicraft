@@ -12,9 +12,19 @@ use craft::ui::menu::MenuItem;
 use craft::ui::primitives::DocRun;
 use egui::{Color32, Response, TextStyle, TextWrapMode, Ui, Vec2, Widget, WidgetText};
 
+/// Colour role for [`selectable_caption`], mapped directly to Craft's shade and tone tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextTone {
+    Normal,
+    Muted,
+    Faint,
+    Error,
+    Ok,
+}
+
 pub trait EditorUi {
     fn caption(&mut self, text: impl Into<WidgetText>) -> Response;
-    fn selectable_caption(&mut self, role: Type, value: impl AsRef<str>, ink: Color32) -> Response;
+    fn selectable_caption(&mut self, role: Type, value: impl AsRef<str>, tone: TextTone) -> Response;
     fn action(&mut self, text: impl Into<WidgetText>) -> Response;
     fn compact_action(&mut self, text: impl Into<WidgetText>) -> Response;
     fn choice(&mut self, selected: bool, text: impl Into<WidgetText>) -> Response;
@@ -31,8 +41,8 @@ impl EditorUi for Ui {
         caption(self, text.into(), self.wrap_mode())
     }
 
-    fn selectable_caption(&mut self, role: Type, value: impl AsRef<str>, ink: Color32) -> Response {
-        selectable_caption(self, role, value, ink, self.wrap_mode())
+    fn selectable_caption(&mut self, role: Type, value: impl AsRef<str>, tone: TextTone) -> Response {
+        selectable_caption(self, role, value, tone, self.wrap_mode())
     }
 
     fn action(&mut self, text: impl Into<WidgetText>) -> Response {
@@ -243,7 +253,7 @@ fn caption_text(galley: &egui::Galley) -> Text {
 }
 
 /// Keep the text as the accessible value. Selection and copy include the full text of a shortened line.
-pub fn selectable_caption(ui: &mut Ui, role: Type, value: impl AsRef<str>, ink: Color32, mode: TextWrapMode) -> Response {
+pub fn selectable_caption(ui: &mut Ui, role: Type, value: impl AsRef<str>, tone: TextTone, mode: TextWrapMode) -> Response {
     use craft::theme::variant::Tone;
     use craft::ui::display::Shade;
     use craft::ui::primitives::Span;
@@ -253,7 +263,9 @@ pub fn selectable_caption(ui: &mut Ui, role: Type, value: impl AsRef<str>, ink: 
     let face = match role {
         Type::Caption | Type::DataSmall | Type::Path | Type::Key => TypeRole::Caption,
         Type::Data | Type::DataLarge => TypeRole::Mono,
-        Type::Label => TypeRole::Label,
+        // `Type::Label` is 12 pt proportional (`theme::font`), matching the status bar hint.
+        // `TypeRole::Label` is 13 pt for control chrome, so `MessageBody` carries the 12 pt size.
+        Type::Label => TypeRole::MessageBody,
         Type::Body => TypeRole::Body,
         Type::Title => TypeRole::Title,
         Type::Heading => TypeRole::Heading,
@@ -262,16 +274,14 @@ pub fn selectable_caption(ui: &mut Ui, role: Type, value: impl AsRef<str>, ink: 
     if matches!(role, Type::Path | Type::Key | Type::DataSmall) {
         span = span.mono().at_role_size();
     }
-    let mut text = SelectableText::spans("", vec![span]).role(face);
-    if ink == T.error {
-        text = text.tone(Tone::Bad);
-    } else if ink == T.ok {
-        text = text.tone(Tone::Good);
-    } else if ink == T.text_dim {
-        text = text.shade(Shade::Muted);
-    } else if ink == T.text_faint {
-        text = text.shade(Shade::Faint);
-    }
+    let text = SelectableText::spans("", vec![span]).role(face);
+    let text = match tone {
+        TextTone::Normal => text,
+        TextTone::Muted => text.shade(Shade::Muted),
+        TextTone::Faint => text.shade(Shade::Faint),
+        TextTone::Error => text.tone(Tone::Bad),
+        TextTone::Ok => text.tone(Tone::Good),
+    };
     let text = match mode {
         TextWrapMode::Wrap => text.multiline(),
         TextWrapMode::Truncate => text.elide(Elide::End),
@@ -2889,5 +2899,45 @@ mod tests {
         assert!(!saw_toggle, "hovering disabled toggle painted no hover stroke");
         let (_, _, saw_radio) = run(Some(radio_rect.center()));
         assert!(!saw_radio, "hovering disabled radio painted no hover stroke");
+    }
+
+    #[test]
+    fn selectable_caption_label_matches_status_hint_font_size() {
+        let ctx = egui::Context::default();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 120.0));
+        let draw = || {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.caption(crate::theme::text(Type::Label, "Status hint text"));
+                ui.selectable_caption(Type::Label, "Status message text", TextTone::Ok);
+            });
+            out.textures_delta.clear();
+            let mut shapes: Vec<&egui::Shape> = out.shapes.iter().map(|s| &s.shape).collect();
+            let (mut hint_size, mut msg_size) = (None, None);
+            while let Some(shape) = shapes.pop() {
+                match shape {
+                    egui::Shape::Vec(inner) => shapes.extend(inner.iter()),
+                    egui::Shape::Text(t) => {
+                        let text = t.galley.text();
+                        let size = t.galley.job.sections.first().map(|s| s.format.font_id.size);
+                        if text.contains("Status hint text") {
+                            hint_size = size;
+                        } else if text.contains("Status message text") {
+                            msg_size = size;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (hint_size, msg_size)
+        };
+        let _ = draw();
+        let (hint_size, msg_size) = draw();
+        let expected = font(Type::Label).size;
+        assert_eq!(expected, 12.0);
+        assert!((hint_size.expect("hint text painted") - expected).abs() < 1e-3, "hint size: {hint_size:?}");
+        assert!((msg_size.expect("message text painted") - expected).abs() < 1e-3, "message size: {msg_size:?}");
     }
 }

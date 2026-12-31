@@ -165,8 +165,8 @@ pub fn about(app: &App, ui: &mut egui::Ui, label_w: f32) -> Option<Act> {
     let mut act = None;
     let place = crate::platform::placement();
     form_row(ui, label_w, tr!("Version"), |ui| {
-        ui.selectable_caption(Type::Data, env!("ANICRAFT_BUILT_VERSION"), T.text);
-        ui.selectable_caption(Type::Caption, crate::platform::OS.name(), T.text_faint);
+        ui.selectable_caption(Type::Data, env!("ANICRAFT_BUILT_VERSION"), crate::interface::TextTone::Normal);
+        ui.selectable_caption(Type::Caption, crate::platform::OS.name(), crate::interface::TextTone::Faint);
     });
     form_row(ui, label_w, tr!("This copy"), |ui| {
         let mode = if crate::platform::WEB {
@@ -181,7 +181,7 @@ pub fn about(app: &App, ui: &mut egui::Ui, label_w: f32) -> Option<Act> {
         ui.caption(text(Type::Body, mode));
     });
     if let Some((dir, why)) = &place.unwritable {
-        selectable_note(ui, label_w, Type::Caption, tr!("This copy is portable, but {path} can't be written ({error}), so your user folder is used instead.", path = dir.display(), error = why), T.error);
+        selectable_note(ui, label_w, Type::Caption, tr!("This copy is portable, but {path} can't be written ({error}), so your user folder is used instead.", path = dir.display(), error = why), crate::interface::TextTone::Error);
     }
     for (name, dir) in crate::platform::places() {
         let Some(dir) = dir else { continue };
@@ -190,7 +190,7 @@ pub fn about(app: &App, ui: &mut egui::Ui, label_w: f32) -> Option<Act> {
             if ui.add_enabled(there, crate::interface::Action::new(text(Type::Body, tr!("Open")))).on_disabled_hover_text(tr!("Not made yet")).clicked() {
                 act = Some(Act::Open(dir.clone()));
             }
-            crate::interface::selectable_caption(ui, Type::Path, dir.display().to_string(), if there { T.text } else { T.text_faint }, egui::TextWrapMode::Wrap);
+            crate::interface::selectable_caption(ui, Type::Path, dir.display().to_string(), if there { crate::interface::TextTone::Normal } else { crate::interface::TextTone::Faint }, egui::TextWrapMode::Wrap);
         });
     }
     if let Some(d) = &app.desktop {
@@ -203,7 +203,7 @@ pub fn about(app: &App, ui: &mut egui::Ui, label_w: f32) -> Option<Act> {
                     Entry::Other(other, _) => (tr!("The menu starts another AppImage: {path}", path = other.display()), Some((tr!("Use This Copy"), Act::Add))),
                     Entry::Foreign => (tr!("A menu entry of AniCraft's name that AniCraft didn't add is there; it is left as it is").to_string(), None),
                 };
-                crate::interface::selectable_caption(ui, Type::Body, state, T.text, egui::TextWrapMode::Wrap);
+                crate::interface::selectable_caption(ui, Type::Body, state, crate::interface::TextTone::Normal, egui::TextWrapMode::Wrap);
                 ui.horizontal(|ui| {
                     if let Some((label, a)) = button
                         && ui.action(text(Type::Body, label)).clicked()
@@ -214,7 +214,7 @@ pub fn about(app: &App, ui: &mut egui::Ui, label_w: f32) -> Option<Act> {
                         act = Some(Act::Remove);
                     }
                 });
-                crate::interface::selectable_caption(ui, Type::Path, d.data_home.display().to_string(), T.text_faint, egui::TextWrapMode::Wrap);
+                crate::interface::selectable_caption(ui, Type::Path, d.data_home.display().to_string(), crate::interface::TextTone::Faint, egui::TextWrapMode::Wrap);
             });
         });
     }

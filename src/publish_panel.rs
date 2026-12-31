@@ -406,12 +406,12 @@ fn output_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat) {
             app.publish.output_edit = None;
         }
     }
-    let (role, note, ink) = match (&checked, &base) {
-        (Err(e), _) => (Type::Caption, crate::i18n::t_dyn(e).into_owned(), T.error),
-        (Ok(rel), Ok((dir, _))) => (Type::Path, dir.join(rel).display().to_string(), T.text_dim),
-        (Ok(rel), Err(_)) => (Type::Caption, tr!("{path}, beside the document once it is saved", path = rel.display().to_string()), T.text_faint),
+    let (role, note, tone) = match (&checked, &base) {
+        (Err(e), _) => (Type::Caption, crate::i18n::t_dyn(e).into_owned(), crate::interface::TextTone::Error),
+        (Ok(rel), Ok((dir, _))) => (Type::Path, dir.join(rel).display().to_string(), crate::interface::TextTone::Muted),
+        (Ok(rel), Err(_)) => (Type::Caption, tr!("{path}, beside the document once it is saved", path = rel.display().to_string()), crate::interface::TextTone::Faint),
     };
-    crate::theme::selectable_note(ui, FORM_LABEL_DIALOG, role, note, ink);
+    crate::theme::selectable_note(ui, FORM_LABEL_DIALOG, role, note, tone);
 }
 
 /// A setting changed: kept in the document (drags coalesce into one undo step).
@@ -553,7 +553,7 @@ fn encoding_rows(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, v: &VideoSe
         form_note(ui, FORM_LABEL_DIALOG, text(Type::Caption, tr!("Automatic with AniCraft's own MP4 encoder: quality 14, High profile and a keyframe at least every 2 seconds. ffmpeg has its own.")));
     }
     if let Some(why) = e.problem(container) {
-        crate::theme::selectable_note(ui, FORM_LABEL_DIALOG, Type::Caption, tr!("Publish can't make this video yet: {why}", why = problem_text(why)), T.error);
+        crate::theme::selectable_note(ui, FORM_LABEL_DIALOG, Type::Caption, tr!("Publish can't make this video yet: {why}", why = problem_text(why)), crate::interface::TextTone::Error);
     } else if container == Some(VideoContainer::Mp4)
         && let Some(why) = e.needs_ffmpeg()
     {
@@ -967,7 +967,7 @@ fn job_rows(ui: &mut egui::Ui, job: &Job) {
             } else {
                 ui.caption(text(Type::Label, tr!("Waiting")));
             }
-            ui.selectable_caption(Type::Path, file.as_str(), T.text_dim);
+            ui.selectable_caption(Type::Path, file.as_str(), crate::interface::TextTone::Muted);
         });
     }
 }
@@ -996,27 +996,27 @@ fn report_rows(ui: &mut egui::Ui, r: &Report) {
                 ui.caption(text(Type::Label, s).color(c));
                 let files: Vec<String> = o.files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
                 if !files.is_empty() {
-                    ui.selectable_caption(Type::Path, files.join(", "), T.text_dim);
+                    ui.selectable_caption(Type::Path, files.join(", "), crate::interface::TextTone::Muted);
                 }
             });
             if !o.message.is_empty() {
                 // The exporter's English, translated when a catalog has it.
                 ui.horizontal(|ui| {
                     ui.add_space(128.0);
-                    crate::interface::selectable_caption(ui, Type::Caption, sentence(&crate::i18n::t_dyn(&o.message)), T.text_faint, egui::TextWrapMode::Wrap);
+                    crate::interface::selectable_caption(ui, Type::Caption, sentence(&crate::i18n::t_dyn(&o.message)), crate::interface::TextTone::Faint, egui::TextWrapMode::Wrap);
                 });
             }
             if !o.warning.is_empty() && o.warning != o.message {
                 // Artwork was left out: the picture is partial, and the report says so.
                 ui.horizontal(|ui| {
                     ui.add_space(128.0);
-                    crate::interface::selectable_caption(ui, Type::Caption, sentence(&crate::i18n::t_dyn(&o.warning)), T.text_faint, egui::TextWrapMode::Wrap);
+                    crate::interface::selectable_caption(ui, Type::Caption, sentence(&crate::i18n::t_dyn(&o.warning)), crate::interface::TextTone::Faint, egui::TextWrapMode::Wrap);
                 });
             }
         }
     });
     if let Some(dir) = r.files().first().and_then(|f| f.parent()).filter(|d| !d.as_os_str().is_empty()) {
-        ui.selectable_caption(Type::Caption, tr!("In {folder}", folder = dir.display().to_string()), T.text_faint);
+        ui.selectable_caption(Type::Caption, tr!("In {folder}", folder = dir.display().to_string()), crate::interface::TextTone::Faint);
     }
 }
 
@@ -1286,9 +1286,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The video encoder rows (#801) on the interface's Number and Picker: a stored quality outside the MP4 range is shown
-    /// and kept as it is (for the note to report), as egui's clamp_existing_to_range(false) kept it, and a profile is
-    /// chosen from the Profile picker's rows.
+    /// The video encoder rows (#801) on the interface's Number and Picker: a stored quality outside the MP4 range is
+    /// shown and kept unclamped (for the note to report), and a profile is chosen from the Profile picker's rows.
     #[test]
     fn the_video_rows_keep_an_out_of_range_quality_and_take_a_profile_from_their_picker() {
         use egui::accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeId};

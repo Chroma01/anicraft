@@ -285,8 +285,8 @@ pub fn save_window(app: &mut App, ctx: &egui::Context) {
                     )
                     .color(T.accent_text),
                 ),
-                Ok(p) => ui.selectable_caption(Type::Path, p.display().to_string(), T.text_dim),
-                Err(e) => ui.selectable_caption(Type::Caption, crate::i18n::t_dyn(&e.to_string()), T.error),
+                Ok(p) => ui.selectable_caption(Type::Path, p.display().to_string(), crate::interface::TextTone::Muted),
+                Err(e) => ui.selectable_caption(Type::Caption, crate::i18n::t_dyn(&e.to_string()), crate::interface::TextTone::Error),
             };
             ui.caption(text(Type::Caption, tr!("The template keeps the document as it is now. The open document doesn't change.")));
             ui.add_space(4.0);

@@ -5,6 +5,7 @@
     "typography.body_strong.size": 13,
     "typography.caption.size": 11,
     "typography.label.size": 13,
+    "typography.message_body.size": 12,
     "typography.mono.size": 12,
     "typography.heading.size": 16,
     "size.control.md": 28,

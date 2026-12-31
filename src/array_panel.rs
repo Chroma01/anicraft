@@ -833,7 +833,7 @@ pub(crate) fn show_timeline_modal(app: &mut App, ctx: &egui::Context) {
         });
         if let Some(error) = &config.error {
             egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                ui.selectable_caption(Type::Caption, crate::i18n::t_dyn(&error.to_string()), T.text_faint);
+                ui.selectable_caption(Type::Caption, crate::i18n::t_dyn(&error.to_string()), crate::interface::TextTone::Faint);
             });
         }
         if let Some(anicraft_engine::EngineError::ArrayDuration { suggested: Some(frames), .. }) = config.error.as_ref()
@@ -904,7 +904,7 @@ pub(crate) fn remember_text_focus(ctx: &egui::Context) {
 }
 
 fn focused_text(ctx: &egui::Context) -> Option<Id> {
-    ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused())
+    ctx.memory(|m| m.focused()).filter(|_| crate::interface::editing_text(ctx))
 }
 
 pub(crate) fn finish_frame(app: &mut App, ctx: &egui::Context) {
@@ -1332,7 +1332,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         }
     }
     if let Some(error) = &state.error {
-        ui.selectable_caption(Type::Caption, crate::i18n::t_dyn(error), T.text_faint);
+        ui.selectable_caption(Type::Caption, crate::i18n::t_dyn(error), crate::interface::TextTone::Faint);
     }
 
     ui.add_space(8.0);
@@ -1865,11 +1865,12 @@ fn filter_stops(ui: &mut Ui, source: &[FilterEntry], filters: &mut [Filter], ope
                         };
                         let mut values = filter.clone();
                         let edited = if let Filter::Blur { blur_x, blur_y, .. } = &mut values {
-                            ui.horizontal_wrapped(|ui| {
+                            let (bx, by) = ui.horizontal_wrapped(|ui| {
                                 crate::panels::filter_blur_fields(ui, &label, blur_x, blur_y)
-                            }).inner && blur_x.is_finite() && blur_y.is_finite()
+                            }).inner;
+                            (bx.changed() || by.changed()) && blur_x.is_finite() && blur_y.is_finite()
                         } else {
-                            let mut edit = None;
+                            let mut edit = crate::panels::FilterEdit::default();
                             let read_only = !entry.enabled && matches!(values, Filter::AdjustColor { .. });
                             let mut rows = |ui: &mut Ui| {
                                 crate::panels::effect_filter_rows(ui, crate::panels::FilterRows::Array, &label, &mut values, &mut edit)
@@ -1878,7 +1879,7 @@ fn filter_stops(ui: &mut Ui, source: &[FilterEntry], filters: &mut [Filter], ope
                             if let Some(popup) = popup {
                                 *gesture = Some(EditGesture::Picker(ui.ctx().viewport_id(), popup));
                             }
-                            edit.is_some()
+                            edit.label.is_some()
                         };
                         if edited { *filter = values.sanitized(); }
                         edited
@@ -1908,8 +1909,8 @@ fn colour_stop(ui: &mut Ui, stop: &mut ArrayPropertyStop, gesture: &mut Option<E
                 let (mul, add) = form_row(ui, FORM_LABEL_DOCK, label, |ui| {
                     crate::panels::advanced_colour_fields(ui, &mut mv, &mut ov, mul_name, off_name)
                 });
-                if mul && mv.is_finite() { *multiplier = mv / 100.0; }
-                if add && ov.is_finite() { transform.add[i] = ov / 255.0; }
+                if mul.changed() && mv.is_finite() { *multiplier = mv / 100.0; }
+                if add.changed() && ov.is_finite() { transform.add[i] = ov / 255.0; }
             }
             return before != (stop.color, stop.alpha);
         }
@@ -5518,5 +5519,49 @@ mod tests {
         assert!(app.s.doc == doc && app.s.selection == selection && !app.s.in_gesture());
         assert_eq!(app.s.history_len(), steps);
         assert_eq!(app.array_panel.mode(), None);
+    }
+
+    #[test]
+    fn single_escape_cancels_array_preview_after_clicking_error_text() {
+        let (mut app, ctx) = linear_app();
+        let (doc, selection, steps) = (app.s.doc.clone(), app.s.selection.clone(), app.s.history_len());
+        app.array_panel.select_mode(&mut app.s, Some(Mode::Linear));
+        assert!(app.s.array_preview_active());
+        let err = "Array preview diagnostic text";
+        app.array_panel.error = Some(err.into());
+
+        // Draw tall enough that the bottom error text is visible without scrolling.
+        let tall = |app: &mut App, events: Vec<Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1400.0))),
+                events,
+                ..Default::default()
+            };
+            <App as eframe::App>::raw_input_hook(app, &ctx, &mut input);
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        tall(&mut app, vec![]);
+        let shown = tall(&mut app, vec![]);
+        let err_node = shown
+            .iter()
+            .find(|(_, n)| !n.is_hidden() && n.role() == Role::Label && n.value() == Some(err))
+            .map(|(_, n)| n.clone())
+            .expect("Array error text");
+        let rect = err_node.bounds().unwrap();
+        let pos = egui::pos2(((rect.x0 + rect.x1) / 2.0) as f32, ((rect.y0 + rect.y1) / 2.0) as f32);
+        tall(&mut app, vec![Event::PointerMoved(pos)]);
+        tall(&mut app, vec![Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        tall(&mut app, vec![Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        tall(&mut app, vec![]);
+        assert!(ctx.text_edit_focused(), "clicked error text holds read-only focus");
+        assert!(!crate::interface::editing_text(&ctx), "error text does not count as an editable field");
+
+        // One Escape press cancels the preview immediately.
+        tall(&mut app, vec![key(Key::Escape, true), key(Key::Escape, false)]);
+        assert!(!app.s.array_preview_active(), "single Escape cancelled Array preview");
+        assert!(app.s.doc == doc && app.s.selection == selection && !app.s.in_gesture());
+        assert_eq!(app.s.history_len(), steps);
     }
 }
