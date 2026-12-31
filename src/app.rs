@@ -686,6 +686,8 @@ pub struct App {
     pub publish: crate::publish_panel::PublishState,
     /// File › Import › Import Video while its window is open (ADR 0116).
     pub video_import: Option<crate::video_import::VideoImport>,
+    /// An image sequence being read, with its progress window (P-037).
+    pub sequence_import: Option<crate::sequence_import::SequenceImport>,
     /// The reference videos' pictures for the stage: decoded on demand, within a memory budget.
     pub video: anicraft_engine::video::Cache,
     /// Why a reference video can't be shown, as last said in the status bar (said once).
@@ -709,12 +711,15 @@ pub struct App {
     /// Saved paths to reopen after a surface stall. Recovery copies are already flushed.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) reopen_after_surface_stall: Option<Vec<PathBuf>>,
-    /// The file dialog a command asked for (command, parameter, title, file name), shown at the
-    /// end of the frame, and the open dialog's answer to come.
+    /// The file dialog a command asked for (command, parameter, title, file name), shown once
+    /// open menus have closed and painted a clean frame, and the open dialog's answer to come.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) file_request: Option<(&'static str, &'static str, String, String)>,
+    /// Clean frames still to paint before opening a blocking system file picker.
     #[cfg(not(target_arch = "wasm32"))]
-    file_dialog: Option<(&'static str, &'static str, platform::FileAnswer)>,
+    file_request_wait: u8,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) file_dialog: Option<(&'static str, &'static str, platform::FileAnswer)>,
     pub prefs: prefs::Prefs,
     saved_tool_faces: crate::tool_flyouts::Faces,
     pub show_prefs: bool,
@@ -1058,6 +1063,7 @@ impl App {
             find: Default::default(),
             publish: Default::default(),
             video_import: None,
+            sequence_import: None,
             video: Default::default(),
             video_failed: None,
             explorer: Default::default(),
@@ -1073,6 +1079,8 @@ impl App {
             reopen_after_surface_stall: None,
             #[cfg(not(target_arch = "wasm32"))]
             file_request: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            file_request_wait: 0,
             #[cfg(not(target_arch = "wasm32"))]
             file_dialog: None,
             saved_tool_faces: prefs.tool_faces.clone(),
@@ -3909,7 +3917,7 @@ impl App {
     }
 
     pub(crate) fn document_modal_open(&self) -> bool {
-        self.prompt.is_some() || self.convert.is_some() || self.new_symbol.is_some() || self.shape_dialog.is_some() || self.trace.is_some() || self.doc_settings.is_some() || self.audio_keys.is_some() || self.confirm.is_some() || self.tabs.asking() || self.plugin_dialog.is_some() || self.templates.save.is_some() || self.video_import.is_some()
+        self.prompt.is_some() || self.convert.is_some() || self.new_symbol.is_some() || self.shape_dialog.is_some() || self.trace.is_some() || self.doc_settings.is_some() || self.audio_keys.is_some() || self.confirm.is_some() || self.tabs.asking() || self.plugin_dialog.is_some() || self.templates.save.is_some() || self.video_import.is_some() || self.sequence_import.is_some()
     }
 
     /// The single entry point for user-initiated commands: asks first when the engine says the
@@ -4110,6 +4118,23 @@ impl App {
                 if let Some(note) = v["note"].as_str() {
                     said.push(' ');
                     said.push_str(&crate::i18n::t_dyn(note));
+                }
+                self.status_ok(said);
+            }
+            "file.import_image_sequence" => {
+                // From the start screen's menus: the document with the new layer is what to see.
+                self.start = None;
+                let n = v["frames"].as_u64().unwrap_or(0);
+                let from = v["from"].as_u64().unwrap_or(0) + 1;
+                let mut said = trn!("{n} picture is on a new layer from frame {from}. {undo} to undo.", "{n} pictures are on a new layer from frame {from}. {undo} to undo.", n, from = from, undo = self.undo_key());
+                let missing = v["missing"].as_u64().unwrap_or(0);
+                if missing > 0 {
+                    said.push(' ');
+                    said.push_str(&trn!("{n} number is missing from the sequence.", "{n} numbers are missing from the sequence.", missing));
+                }
+                if v["truncated"] == true {
+                    said.push(' ');
+                    said.push_str(tr!("The sequence was longer than one import takes: the rest was left out."));
                 }
                 self.status_ok(said);
             }
@@ -4518,6 +4543,7 @@ impl App {
             // A video, read by the ffmpeg on this computer (ADR 0116); or another file for the
             // active layer's reference video.
             "file.import_video" => Some((tr_noop!("Import video (frames in the document, or a reference layer for tracing)"), "path", "video.mp4".to_string())),
+            "file.import_image_sequence" => Some((tr_noop!("Import image sequence (pick any one picture of the numbered run)"), "path", "frame0001.png".to_string())),
             "layer.set_video" => Some((tr_noop!("Relink the reference video (choose the video file)"), "path", "video.mp4".to_string())),
             "plugin.install" => Some((tr_noop!("Install plug-in (.wasm file)"), "path", "plugin.wasm".to_string())),
             // Saved commands (ADR 0097): run a file, or copy one into your commands.
@@ -4546,12 +4572,14 @@ impl App {
                 return;
             }
             if is_file && self.prefs.native_dialogs && self.shot.is_none() && !platform::WEB {
-                // The platform's own dialog, shown at the end of the frame (it needs the
-                // window); the answer runs the command in a later frame. One at a time.
+                // The platform's own dialog, shown once any open menu has closed and painted a
+                // clean frame (it needs the window); the answer runs the command in a later frame.
+                // One at a time.
                 self.playing = false;
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.file_dialog.is_none() {
+                if !self.file_dialog_open() {
                     self.file_request = Some((id, key, crate::i18n::t(title).to_string(), text));
+                    self.file_request_wait = 1;
                 }
                 return;
             }
@@ -5155,8 +5183,10 @@ impl App {
                     self.save_workspace(&p.text);
                     return;
                 }
-                // Through `request`, so opening over unsaved work or saving over a file asks first.
-                self.request(p.cmd, picker_params(p.cmd, p.key, &p.text));
+                // Through `apply_file_picker`, so a numbered image picked for Import to Stage or
+                // Import Image Sequence searches its folder first; everything else goes through
+                // `request` (opening over unsaved work or saving over a file asks first).
+                self.apply_file_picker(p.cmd, p.key, &p.text, ctx);
             }
         } else if cancel {
             self.prompt = None;
@@ -5489,15 +5519,8 @@ impl eframe::App for App {
         if frame.wgpu_render_state().is_some() {
             crate::gpu_watch::check_device();
         }
-        // Stage work on the window's device is submitted only while this frame runs (ADR 0105).
-        let _in_frame = crate::gpu_stage::in_frame(ui.ctx());
         #[cfg(not(target_arch = "wasm32"))]
-        self.poll_file_dialog();
-        self.frame(ui);
-        // A few frames drawn: the window started (#207).
-        crate::startup::frame();
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some((id, key, title, name)) = self.file_request.take() {
+        if let Some((id, key, title, name)) = self.take_ready_file_request(ui.ctx()) {
             match platform::start_file_dialog(id, &title, &name, frame, ui.ctx().clone()) {
                 Some(answer) => self.file_dialog = Some((id, key, answer)),
                 // No blocking fallback: on macOS that is what crashed.
@@ -5505,6 +5528,17 @@ impl eframe::App for App {
                     self.status_err(crate::i18n::t(tr_noop!("The file dialog could not be shown")));
                 }
             }
+        }
+        // Stage work on the window's device is submitted only while this frame runs (ADR 0105).
+        let _in_frame = crate::gpu_stage::in_frame(ui.ctx());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_file_dialog(ui.ctx());
+        self.frame(ui);
+        // A few frames drawn: the window started (#207).
+        crate::startup::frame();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.file_request.is_some() {
+            ui.ctx().request_repaint();
         }
         #[cfg(not(target_arch = "wasm32"))]
         crate::plugin_export_ui::start_browse(self, frame, ui.ctx());
@@ -5553,16 +5587,65 @@ impl App {
         self.paint_preview_next = Some(p);
     }
 
-    /// The file dialog's answer, once given, runs its command (through `request`: it may ask first).
+    /// Takes a pending native file-dialog request once any open popup menu has closed and one
+    /// clean frame has painted and presented, so a blocking OS file picker never leaves File ›
+    /// Import painted on screen behind it.
     #[cfg(not(target_arch = "wasm32"))]
-    fn poll_file_dialog(&mut self) {
+    pub(crate) fn take_ready_file_request(&mut self, ctx: &egui::Context) -> Option<(&'static str, &'static str, String, String)> {
+        if self.file_request.is_none() {
+            self.file_request_wait = 0;
+            return None;
+        }
+        if egui::Popup::is_any_open(ctx) {
+            egui::Popup::close_all(ctx);
+            self.file_request_wait = 0;
+            ctx.request_repaint();
+            return None;
+        }
+        if self.file_request_wait > 0 {
+            self.file_request_wait -= 1;
+            ctx.request_repaint();
+            return None;
+        }
+        self.file_request.take()
+    }
+
+    /// Runs a command whose file came from the person's own file picker (native picker or built-in
+    /// prompt). A numbered raster image picked for Import to Stage or Import Image Sequence
+    /// searches its folder on a thread first (not on the web build); everything else runs through
+    /// [`App::request`].
+    pub(crate) fn apply_file_picker(&mut self, id: &str, key: &str, value: &str, ctx: &egui::Context) {
+        let params = picker_params(id, key, value);
+        let path = std::path::Path::new(value);
+        if !platform::WEB
+            && key == "path"
+            && matches!(id, "file.import" | "file.import_image_sequence")
+            && anicraft_engine::is_image(path)
+            && anicraft_engine::cmds_sequence::has_number(path)
+            && self.stagger.is_none()
+            && !crate::array_panel::blocked_command(self, id)
+        {
+            let origin = if id == "file.import" {
+                crate::sequence_import::Origin::ImportToStage(params)
+            } else {
+                crate::sequence_import::Origin::Sequence
+            };
+            crate::sequence_import::start(self, ctx, path.to_path_buf(), origin);
+            return;
+        }
+        self.request(id, params);
+    }
+
+    /// The file dialog's answer, once given, runs its command (through `apply_file_picker`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn poll_file_dialog(&mut self, ctx: &egui::Context) {
         if let Some((id, key, answer)) = &self.file_dialog {
             match answer.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Ok(Some(path)) => {
                     let (id, key) = (*id, *key);
                     self.file_dialog = None;
-                    self.request(id, picker_params(id, key, &path.to_string_lossy()));
+                    self.apply_file_picker(id, key, &path.to_string_lossy(), ctx);
                 }
                 Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.file_dialog = None,
             }
@@ -5774,6 +5857,7 @@ impl App {
         crate::brush_panel::show(self, &ctx);
         crate::publish_panel::show(self, &ctx);
         crate::video_import::window(self, &ctx);
+        crate::sequence_import::window(self, &ctx);
         crate::test_movie::show(self, &ctx);
         crate::envelope::show(self, &ctx);
         crate::ease_editor::show(self, &ctx);
@@ -6203,7 +6287,9 @@ mod file_dialog_tests {
 
     #[test]
     fn picked_bitmap_appends_at_playhead_and_undo_restores_scene_or_symbol() {
-        let path = std::env::temp_dir().join(format!("anicraft-picker-bitmap-{}.png", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anicraft-picker-bitmap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.png");
         std::fs::write(&path, anicraft_render::encode_png(2, 4, &[255; 32]).unwrap()).unwrap();
         for symbol in [false, true] {
             let ctx = egui::Context::default();
@@ -6223,7 +6309,7 @@ mod file_dialog_tests {
                 let (tx, rx) = std::sync::mpsc::channel();
                 app.file_dialog = Some(("file.import", "path", rx));
                 tx.send(Some(path.clone())).unwrap();
-                app.poll_file_dialog();
+                app.poll_file_dialog(&ctx);
             };
             pick(&mut app);
             assert_eq!(app.s.layer, layer);
@@ -6244,7 +6330,7 @@ mod file_dialog_tests {
             assert_eq!(app.s.doc, locked);
             assert!(app.status.as_ref().is_some_and(|status| status.error && status.text.contains("locked")));
         }
-        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A document the system hands over while a file dialog is up waits for its answer and the
@@ -6272,7 +6358,7 @@ mod file_dialog_tests {
         assert_eq!(app.s.path, None, "nothing opens while the dialog is up");
         // The answer is a file that exists: Replace? is asked, and the open still waits.
         answer.send(Some(existing.clone())).unwrap();
-        app.poll_file_dialog();
+        app.poll_file_dialog(&ctx);
         frame(&mut app);
         assert_eq!(app.s.path, None, "nothing opens while the overwrite question is open");
         // Replace, as the confirmation's button does.
