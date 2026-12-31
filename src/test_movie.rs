@@ -806,7 +806,7 @@ mod tests {
 
     #[test]
     fn dragging_across_an_output_line_copies_its_text() {
-        use egui::{Event, Modifiers, PointerButton};
+        use egui::{Event, Modifiers, PointerButton, accesskit::Role};
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some("unused.png".into()));
@@ -816,11 +816,18 @@ mod tests {
         let mut draw = |events| {
             crate::interface::before_input(&ctx, 1.0);
             let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 940.0))), ..Default::default() };
-            ctx.run_ui(input, |ui| app.frame(ui)).platform_output
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output
         };
         draw(vec![]);
         let tree = draw(vec![]).accesskit_update.unwrap();
-        let bounds = tree.nodes.iter().find(|(_, n)| n.value() == Some(line)).and_then(|(_, n)| n.bounds()).expect("output line");
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| !n.is_hidden() && n.role() == Role::Label && n.value() == Some(line))
+            .and_then(|(_, n)| n.bounds())
+            .expect("output line");
         let y = ((bounds.y0 + bounds.y1) / 2.0) as f32;
         let left = egui::pos2(bounds.x0 as f32 + 0.5, y);
         let right = egui::pos2(bounds.x1 as f32 - 0.5, y);

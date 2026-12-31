@@ -6231,7 +6231,7 @@ mod clipboard_key_tests {
     }
 
     #[test]
-    fn the_palette_field_is_as_tall_as_production_s_heading_field() {
+    fn the_palette_field_matches_the_heading_text_field_height() {
         let (ctx, mut app) = app();
         ctx.enable_accesskit();
         app.palette = Some(crate::dialogs::Palette::default());
@@ -6242,15 +6242,15 @@ mod clipboard_key_tests {
             nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
         }
         let field = nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Command palette")).and_then(|n| n.bounds()).expect("the palette field");
-        // Reference single-line Heading TextEdit laid out in the app's style, which the frames above applied.
+        // Single-line Heading TextEdit laid out in the app's style, which the frames above applied.
         let mut query = String::new();
-        let mut production = 0.0;
+        let mut heading_height = 0.0;
         let mut out = ctx.run_ui(input(Modifiers::NONE, vec![]), |ui| {
-            production = ui.add(egui::TextEdit::singleline(&mut query).font(egui::TextStyle::Heading).desired_width(f32::INFINITY)).rect.height();
+            heading_height = ui.add(egui::TextEdit::singleline(&mut query).font(egui::TextStyle::Heading).desired_width(f32::INFINITY)).rect.height();
         });
         out.textures_delta.clear();
-        assert!(production > ctx.global_style().spacing.interact_size.y, "production's Heading field {production} is taller than a control");
-        assert!((field.height() as f32 - production).abs() < 0.5, "palette field {} pt vs production's {production} pt", field.height());
+        assert!(heading_height > ctx.global_style().spacing.interact_size.y, "Heading field {heading_height} is taller than a control");
+        assert!((field.height() as f32 - heading_height).abs() < 0.5, "palette field {} pt vs Heading field {heading_height} pt", field.height());
     }
 
     #[test]

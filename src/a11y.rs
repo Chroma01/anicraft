@@ -746,7 +746,7 @@ mod tests {
 
     /// The Apply to radios use the editor’s 8 pt spacing beside the label.
     #[test]
-    fn the_layer_effects_scope_radios_stand_production_s_item_spacing_apart() {
+    fn the_layer_effects_scope_radios_stand_item_spacing_apart() {
         use crate::panels::EffectOf;
         let find = |t: &TreeUpdate, role: Role, text: &str| {
             t.nodes
@@ -776,7 +776,7 @@ mod tests {
         assert!(((whole.y0 + whole.y1) - (this_key.y0 + this_key.y1)).abs() <= 2.0, "one line: {whole:?} {this_key:?}");
         assert!(
             whole.x0 > label.x1 && whole.y0 < label.y1 && whole.y1 > label.y0,
-            "beside the label in the wide float, as production's: label {label:?} whole {whole:?}"
+            "beside the label in the wide float: label {label:?} whole {whole:?}"
         );
         let item = ctx.global_style().spacing.item_spacing.x as f64;
         let gap = this_key.x0 - whole_text.x1;
@@ -862,7 +862,7 @@ mod tests {
         );
         assert!(
             whole.y0 >= label.y1 - 0.5 && (whole.x0 - label.x0).abs() <= 1.0,
-            "the radios under the label, at its x, as production's form row stacks them: label {label:?} whole {whole:?}"
+            "the radios sit under the label at its x when stacked: label {label:?} whole {whole:?}"
         );
     }
 

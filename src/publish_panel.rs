@@ -1110,10 +1110,14 @@ mod tests {
             let line = |t: &str| {
                 tree.nodes
                     .iter()
-                    .find(|(_, n)| n.value() == Some(t))
+                    .find(|(_, n)| !n.is_hidden() && n.role() != egui::accesskit::Role::TextRun && n.value() == Some(t))
                     .map(|(_, n)| (n.role(), n.label().map(str::to_owned), n.bounds().expect("bounds")))
             };
-            let count = tree.nodes.iter().filter(|(_, n)| n.value() == Some(sentence(message).as_str())).count();
+            let count = tree
+                .nodes
+                .iter()
+                .filter(|(_, n)| !n.is_hidden() && n.role() != egui::accesskit::Role::TextRun && n.value() == Some(sentence(message).as_str()))
+                .count();
             (line(&sentence(message)), line(&sentence(warning)), count)
         };
         let (shown, warned, _) = lines(&report);

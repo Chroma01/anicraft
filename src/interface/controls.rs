@@ -66,9 +66,15 @@ impl EditorUi for Ui {
         let label = text.text().to_owned();
         let styled = (!label.is_empty() && !matches!(&text, WidgetText::Text(_)))
             .then(|| text.into_galley(self, Some(self.wrap_mode()), self.available_width(), TextStyle::Body))
-            .filter(|g| g.job.sections.iter().any(|s| {
-                s.format.font_id != font(Type::Body) || (s.format.color != Color32::PLACEHOLDER && s.format.color != T.text)
-            }));
+            .filter(|g| {
+                g.job.sections.iter().any(|s| {
+                    s.format.font_id != font(Type::Body)
+                        || (s.format.color != Color32::PLACEHOLDER && s.format.color != T.text)
+                        || s.format.italics
+                        || !s.format.underline.is_empty()
+                        || !s.format.strikethrough.is_empty()
+                })
+            });
         let mut response = if let Some(ref galley) = styled {
             use craft::ui::contract::{FieldLayout, LabelKind, ShowContainer as _, SideLabel};
             use craft::ui::layout_components::Row;
@@ -189,7 +195,7 @@ pub fn radio<V: craft::behavior::Value>(ui: &mut Ui, radio: craft::ui::choice::R
 
 /// Craft keeps the ring in `rect` and the clipped ring and label in `interact_rect`.
 pub fn disabled_radio_reason(r: &Response, reason: &str) {
-    if r.enabled() || !r.visible() || craft::ui::runtime::measure::active(&r.ctx) {
+    if r.enabled() || !r.interact_rect.is_positive() || craft::ui::runtime::measure::active(&r.ctx) {
         return;
     }
     let mut area = r.clone();
@@ -1275,7 +1281,9 @@ mod tests {
     }
 
     fn check_label_click(styled: bool) {
+        use egui::accesskit::Role;
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         crate::interface::install(&ctx);
         crate::theme::apply(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 300.));
@@ -1292,6 +1300,7 @@ mod tests {
                 });
             });
             out.textures_delta.clear();
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
             let mut shapes = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
             let mut text = None;
             while let Some(shape) = shapes.pop() {
@@ -1308,10 +1317,15 @@ mod tests {
                     _ => {}
                 }
             }
-            (box_rect, text)
+            (box_rect, text, nodes)
         };
-        let (_, _) = frame(vec![], &mut on);
-        let (box_rect, text) = frame(vec![], &mut on);
+        let _ = frame(vec![], &mut on);
+        let (box_rect, text, nodes) = frame(vec![], &mut on);
+        assert!(nodes.iter().any(|(_, n)| n.role() == Role::CheckBox && n.label() == Some(label)), "checkbox keeps its accessible name");
+        assert!(
+            !nodes.iter().any(|(_, n)| n.role() == Role::Label && n.label() == Some(label)),
+            "label node does not duplicate the checkbox's accessible name"
+        );
         let text = text.unwrap_or_else(|| panic!("the check paints its label {label:?}"));
         // The middle of the painted label: clear of the box (16 pt at the row's start) and of the gap beside it.
         let at = text.center();
@@ -1727,14 +1741,14 @@ mod tests {
         assert_eq!(right_click(clipped, 0), vec![(false, false)]);
     }
 
-    /// Check the outlines of both Preferences radios and the radios used elsewhere in the editor.
+    /// A radio group keeps the editor's option spacing and note alignment.
     #[test]
-    fn a_radio_group_spaces_its_options_and_notes_as_production_did() {
+    fn a_radio_group_spaces_its_options_and_notes() {
         use craft::ui::choice::{Radio, RadioGroup};
         use craft::ui::contract::{Bind, Props as _, ShowContainer as _};
         #[derive(Clone, Copy, PartialEq, Debug)]
         enum Layout {
-            Production,
+            Egui,
             Bare,
             Adapter,
         }
@@ -1757,7 +1771,7 @@ mod tests {
                     egui::Frame::new().inner_margin(20.).show(ui, |ui| {
                         let egui_indent = (ui.spacing().icon_width + ui.spacing().icon_spacing - ui.spacing().item_spacing.x).max(0.0);
                         match layout {
-                            Layout::Production => {
+                            Layout::Egui => {
                                 ui.vertical(|ui| {
                                     for (value, name, note) in OPTIONS {
                                         rects.push(ui.radio_value(&mut pick, value, name).rect);
@@ -1819,20 +1833,20 @@ mod tests {
             let centres: Vec<f32> = rects.iter().map(|r| r.center().y).collect();
             (centres, rects[1], left("Second"), left("The second note"))
         };
-        let (production, _, production_label, production_note) = run(Layout::Production);
+        let (baseline, _, baseline_label, baseline_note) = run(Layout::Egui);
         let (bare, _, bare_label, bare_note) = run(Layout::Bare);
         let (adapter, adapter_box, adapter_label, adapter_note) = run(Layout::Adapter);
         let pitch = |c: &[f32]| (c[1] - c[0], c[2] - c[1]);
         // Align the note with the label text.
-        assert!((production_note - production_label).abs() < 0.5, "production note {production_note} label {production_label}");
+        assert!((baseline_note - baseline_label).abs() < 0.5, "baseline note {baseline_note} label {baseline_label}");
         // A bare Craft RadioGroup uses 2 pt less per gap (two gaps an option) and puts the note left of the label.
-        let (p, b) = (pitch(&production), pitch(&bare));
-        assert!((p.0 - b.0 - 4.0).abs() < 0.5 && (p.1 - b.1 - 4.0).abs() < 0.5, "bare pitch {b:?} vs production {p:?}");
+        let (p, b) = (pitch(&baseline), pitch(&bare));
+        assert!((p.0 - b.0 - 4.0).abs() < 0.5 && (p.1 - b.1 - 4.0).abs() < 0.5, "bare pitch {b:?} vs baseline {p:?}");
         assert!(bare_note < bare_label - 7.5, "bare note {bare_note} label {bare_label}");
-        // The adapter: reference pitch, and the note where the reference note starts so it wraps the same way.
+        // The adapter matches the baseline pitch and note indent so notes wrap identically.
         let a = pitch(&adapter);
-        assert!((a.0 - p.0).abs() < 0.5 && (a.1 - p.1).abs() < 0.5, "adapter pitch {a:?} vs production {p:?}");
-        assert!((adapter_note - production_note).abs() < 0.5, "adapter note {adapter_note} production note {production_note}");
+        assert!((a.0 - p.0).abs() < 0.5 && (a.1 - p.1).abs() < 0.5, "adapter pitch {a:?} vs baseline {p:?}");
+        assert!((adapter_note - baseline_note).abs() < 0.5, "adapter note {adapter_note} baseline note {baseline_note}");
         // Craft leaves 8 pt between its radio mark and label (where egui's radio leaves 4 pt), so the
         // Craft label stands 4 pt right of its note; the test fails if Craft's measure changes.
         const MARK_LABEL_GAP: f32 = 8.;
@@ -1923,12 +1937,12 @@ mod tests {
             assert!(r.0 > FORM_LABEL_DIALOG, "layout {layout}: the group sits under its label (radio x {:.1}, used {:.1})", r.0, r.1);
         }
         // The measured group must fit the same value column as the individual choices.
-        assert!((results[2].1 - results[0].1).abs() < 0.5, "adapter width {:.1} vs production {:.1}", results[2].1, results[0].1);
+        assert!((results[2].1 - results[0].1).abs() < 0.5, "adapter width {:.1} vs baseline {:.1}", results[2].1, results[0].1);
     }
 
     /// Keep the editor’s vertical spacing for the Type, Import as and Write lists.
     #[test]
-    fn radios_in_a_stack_stand_as_far_apart_as_production_s() {
+    fn radios_in_a_stack_keep_item_spacing_pitch() {
         use craft::ui::choice::{Radio, RadioGroup};
         use craft::ui::contract::{Bind, Gap, Props as _, ShowContainer as _};
         use craft::ui::layout_components::Stack;
@@ -1937,7 +1951,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::interface::install(&ctx);
         crate::theme::apply(&ctx);
-        // 0: reference egui radios; 1: bare Craft Stack; 2: the Stack with Gap::Stack. The options' vertical centres.
+        // 0: egui radios; 1: bare Craft Stack; 2: the Stack with Gap::Stack. Returns vertical centres.
         let run = |layout: u8| {
             let mut pick = 0u8;
             let mut rects: Vec<egui::Rect> = Vec::new();
@@ -1974,21 +1988,18 @@ mod tests {
             (c[1] - c[0], c[2] - c[1])
         };
         let spacing = ctx.global_style().spacing.clone();
-        let production = run(0);
+        let baseline = run(0);
         let row = spacing.interact_size.y + spacing.item_spacing.y;
-        assert!((production.0 - row).abs() < 0.5 && (production.1 - row).abs() < 0.5, "production pitch {production:?} vs {row}");
+        assert!((baseline.0 - row).abs() < 0.5 && (baseline.1 - row).abs() < 0.5, "baseline pitch {baseline:?} vs {row}");
         let bare = run(1);
-        assert!(
-            (production.0 - bare.0 - 2.0).abs() < 0.5 && (production.1 - bare.1 - 2.0).abs() < 0.5,
-            "bare stack {bare:?} vs reference {production:?}"
-        );
+        assert!((baseline.0 - bare.0 - 2.0).abs() < 0.5 && (baseline.1 - bare.1 - 2.0).abs() < 0.5, "bare stack {bare:?} vs baseline {baseline:?}");
         let stack = run(2);
-        assert!((stack.0 - production.0).abs() < 0.5 && (stack.1 - production.1).abs() < 0.5, "Gap::Stack {stack:?} vs production {production:?}");
+        assert!((stack.0 - baseline.0).abs() < 0.5 && (stack.1 - baseline.1).abs() < 0.5, "Gap::Stack {stack:?} vs baseline {baseline:?}");
     }
 
     /// Keep the Apply to choices on one line when the available width permits.
     #[test]
-    fn radios_in_a_row_stand_as_far_apart_as_production_s() {
+    fn radios_in_a_row_keep_item_spacing_gap() {
         use craft::ui::choice::{Radio, RadioGroup};
         use craft::ui::contract::{Bind, Gap, Props as _, ShowContainer as _};
         use craft::ui::layout_components::Row;
@@ -2048,13 +2059,13 @@ mod tests {
             (rects[1].left() - text.x1 as f32, text.x0 as f32 - rects[0].right())
         };
         let item = ctx.global_style().spacing.item_spacing.x;
-        let production = run(0);
-        assert!((production.0 - item).abs() < 0.5, "production's radios stand the item spacing apart: {production:?} vs {item}");
+        let baseline = run(0);
+        assert!((baseline.0 - item).abs() < 0.5, "egui radios stand the item spacing apart: {baseline:?} vs {item}");
         let bare = run(1);
-        assert!((production.0 - bare.0 - 4.0).abs() < 0.5, "a Craft Row's default gap: {bare:?} vs production {production:?}");
+        assert!((baseline.0 - bare.0 - 4.0).abs() < 0.5, "a Craft Row's default gap: {bare:?} vs baseline {baseline:?}");
         assert!(bare.0 < bare.1, "with the default gap a label sits nearer the next radio than its own: {bare:?}");
         let inline = run(2);
-        assert!((inline.0 - production.0).abs() < 0.5, "Gap::Inline {inline:?} vs production {production:?}");
+        assert!((inline.0 - baseline.0).abs() < 0.5, "Gap::Inline {inline:?} vs baseline {baseline:?}");
         assert!(inline.0 >= inline.1 - 0.5, "a label is no nearer the next radio than its own: {inline:?}");
     }
 
@@ -2110,7 +2121,7 @@ mod tests {
     }
 
     #[test]
-    fn a_radio_carries_production_s_edge_in_every_palette() {
+    fn a_radio_carries_the_palette_edge_in_every_palette() {
         use crate::theme::Palette;
         use craft::ui::choice::{Radio, RadioGroup};
         use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
@@ -2255,7 +2266,7 @@ mod tests {
 
     /// Light and high-contrast controls retain their visible border.
     #[test]
-    fn an_action_carries_production_s_frame_edge_in_every_palette() {
+    fn an_action_carries_the_palette_frame_edge_in_every_palette() {
         use crate::theme::Palette;
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 300.));
         for palette in [Palette::Graphite, Palette::Light, Palette::HighContrast] {
@@ -2800,24 +2811,38 @@ mod tests {
         let mut draw = |time, events| {
             crate::interface::before_input(&ctx, 1.0);
             let input = egui::RawInput { time: Some(time), events, ..Default::default() };
-            let out = ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 RadioGroup::new("Type", Bind::given(false)).show(ui, |ui, _| {
                     let r = radio(ui, Radio::new(true).label("Masked").enabled(false));
                     ring = r.rect;
                     disabled_radio_reason(&r, reason);
                 });
             });
+            out.textures_delta.clear();
             (ring, out.platform_output.accesskit_update.unwrap().nodes)
         };
         draw(0.0, vec![]);
         let (ring, nodes) = draw(0.1, vec![]);
-        let label = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Label && (n.label() == Some("Masked") || n.value() == Some("Masked"))).unwrap();
+        let label =
+            nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Label && (n.label() == Some("Masked") || n.value() == Some("Masked"))).unwrap();
         let b = label.bounds().unwrap();
-        let at = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
-        assert!(!ring.contains(at));
+        let on_label = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        assert!(!ring.contains(on_label));
         assert!(nodes.iter().any(|(_, n)| n.role() == Role::RadioButton && n.is_disabled() && n.description() == Some(reason)));
-        draw(0.2, vec![egui::Event::PointerMoved(at)]);
-        assert!((1..=15).any(|i| draw(0.2 + f64::from(i) * 0.1, vec![]).1.iter().any(|(_, n)| n.label() == Some(reason) || n.value() == Some(reason))));
+        let mut t = 0.2;
+        for (where_at, pt) in [("label", on_label), ("ring", ring.center())] {
+            draw(t, vec![egui::Event::PointerMoved(pt)]);
+            let shown = (1..=15).any(|_| {
+                t += 0.1;
+                draw(t, vec![]).1.iter().any(|(_, n)| n.label() == Some(reason) || n.value() == Some(reason))
+            });
+            assert!(shown, "disabled radio tooltip appeared over {where_at}");
+            t += 0.1;
+            draw(t, vec![egui::Event::PointerMoved(egui::pos2(0.0, 400.0))]);
+            t += 0.1;
+            draw(t, vec![]);
+            t += 0.1;
+        }
     }
 
     /// Hovering a disabled toggle or disabled radio must not draw the active hovered border stroke.

@@ -611,7 +611,7 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
                                                 .enabled(false)
                                                 )
                                                 .set_name(&tr!("{name} (refused)", name = entry.name()));
-                                            form_note(ui, toggle_indent, text(Type::Caption, tr!("{file} is not used. {why}", file = file, why = why.message())).color(T.error));
+                                            crate::theme::selectable_note(ui, toggle_indent, Type::Caption, tr!("{file} is not used. {why}", file = file, why = why.message()), T.error);
                                         }
                                     }
                                     ui.add_space(2.0);
@@ -743,7 +743,7 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
                             form_note(ui, LW, text(Type::Caption, tr!("ANICRAFT_STAGE_RENDERER is set, and it takes precedence over this choice.")));
                         }
                         if let Some(s) = status {
-                            form_note(ui, LW, text(Type::Caption, s));
+                            crate::theme::selectable_note(ui, LW, Type::Caption, s, T.text_faint);
                         }
                     }
                     ui.add_space(4.0);
@@ -772,7 +772,7 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
                         form_note(ui, LW, text(Type::Caption, tr!("A change takes effect the next time AniCraft starts. If a way doesn't work, AniCraft starts with the next one.")));
                         if let Some(log) = crate::startup::log_path() {
                             form_note(ui, LW, text(Type::Caption, tr!("If AniCraft has trouble starting, this start-up log says why (attach it to a bug report):")));
-                            form_note(ui, LW, text(Type::Path, log.display().to_string()));
+                            crate::theme::selectable_note(ui, LW, Type::Path, log.display().to_string(), T.text);
                         }
                     }
                 });

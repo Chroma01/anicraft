@@ -457,7 +457,7 @@ mod tests {
 
     /// Keep 8 pt between Mask type options when they fit on one row.
     #[test]
-    fn mask_type_radios_stand_production_s_item_spacing_apart() {
+    fn mask_type_radios_stand_item_spacing_apart() {
         use egui::accesskit::Role;
         let ctx = egui::Context::default();
         ctx.enable_accesskit();

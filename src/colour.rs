@@ -393,7 +393,7 @@ pub(crate) fn picker(ui: &mut egui::Ui, popup: Id, c: &mut [u8; 4], alpha: bool,
             ui.caption(tr!("Alpha")).on_hover_text(tip);
             let mut pct = f32::from(c[3]) / 255.0 * 100.0;
             let name = tr!("Alpha");
-            // Craft's slider draws its own rail and thumb from the theme, at the old 148 px track.
+            // Craft's slider draws its own rail and thumb from the theme on a 148 px track.
             let mut shown = f64::from(pct);
             let (id, rect) = ui.allocate_space(vec2(148.0, ui.spacing().interact_size.y));
             // The popup is as dark as Craft's unfilled rail, so the part past the thumb would vanish: a groove in

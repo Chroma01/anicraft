@@ -681,6 +681,12 @@ fn with_field_gesture(app: &mut App, resp: &egui::Response, label: &str, basis: 
         });
     } else {
         if escaped && basis == FieldBasis::Current {
+            if app.live_gesture.is_some_and(|g| g.viewport == viewport && g.widget == Some(widget)) {
+                if app.s.in_gesture() {
+                    app.s.end_gesture();
+                }
+                app.live_gesture = None;
+            }
             return;
         }
         if app.s.in_gesture() {
@@ -6056,12 +6062,96 @@ mod tests {
         let draw = |app: &mut App, events| {
             crate::interface::before_input(&ctx, 1.0);
             let input = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 900.0))), ..Default::default() };
-            let out = ctx.run_ui(input, |ui| camera_props(app, ui));
+            let mut out = ctx.run_ui(input, |ui| camera_props(app, ui));
+            out.textures_delta.clear();
             app.finish_live_gesture(&ctx);
             out.platform_output.accesskit_update.unwrap().nodes
         };
         let press = |pos, pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE };
-        for name in ["Camera rotation", "Camera X", "Camera Y"] {
+        let escape = || {
+            vec![
+                Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                Event::Key { key: Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ]
+        };
+        for (name, on_prefix) in [("Camera rotation", false), ("Camera X", false), ("Camera Y", false), ("Camera X", true), ("Camera Y", true)] {
+            draw(&mut app, vec![]);
+            let nodes = draw(&mut app, vec![]);
+            let b = nodes.iter().find(|(_, n)| n.label() == Some(name)).and_then(|(_, n)| n.bounds()).expect(name);
+            let at = if on_prefix {
+                pos2(b.x0 as f32 - 6.0, ((b.y0 + b.y1) / 2.0) as f32)
+            } else {
+                pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+            };
+            let end = at + vec2(60.0, 0.0);
+            draw(&mut app, vec![Event::PointerMoved(at), press(at, true)]);
+            draw(&mut app, vec![Event::PointerMoved(at + vec2(30.0, 0.0))]);
+            draw(&mut app, vec![Event::PointerMoved(end)]);
+            assert!(app.s.timeline().camera_layer().unwrap().keyframes.iter().any(|k| k.start == 5), "{name} (prefix={on_prefix}) inserted a key");
+            draw(&mut app, escape());
+            draw(&mut app, vec![press(end, false)]);
+            draw(&mut app, vec![]);
+            assert_eq!(app.s.doc, before, "{name} (prefix={on_prefix}) restored the drawing and its original keys");
+            assert_eq!(app.s.frame, 5);
+            assert_eq!(app.s.history().undo_len(), undo);
+            assert!(!app.s.in_gesture());
+        }
+        // An intervening edit during a scrub must not be reverted by Escape, and Escape still ends the gesture.
+        let frames0 = app.s.doc.frame_count();
+        let nodes = draw(&mut app, vec![]);
+        let b = nodes.iter().find(|(_, n)| n.label() == Some("Camera rotation")).and_then(|(_, n)| n.bounds()).expect("Camera rotation");
+        let at = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        let end = at + vec2(60.0, 0.0);
+        draw(&mut app, vec![Event::PointerMoved(at), press(at, true)]);
+        draw(&mut app, vec![Event::PointerMoved(at + vec2(30.0, 0.0))]);
+        draw(&mut app, vec![Event::PointerMoved(end)]);
+        assert!(app.s.in_gesture());
+        app.run("timeline.insert_frame", json!({"frame": 15}));
+        assert_eq!(app.s.doc.frame_count(), frames0 + 1);
+        draw(&mut app, escape());
+        assert!(!app.s.in_gesture(), "Escape closed the stale field gesture");
+        draw(&mut app, vec![press(end, false)]);
+        draw(&mut app, vec![]);
+        assert_eq!(app.s.doc.frame_count(), frames0 + 1, "intervening edit stayed intact");
+    }
+
+    #[test]
+    fn escape_during_selection_transform_scrubs_removes_the_tween_key_and_undo_step() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, Session::default(), Some("unused.png".into()));
+        app.s.execute("draw.rect", &json!({"x": 40, "y": 40, "w": 80, "h": 60, "fill": "#3366cc"})).unwrap();
+        app.s.execute("modify.convert_to_symbol", &json!({"name": "Box"})).unwrap();
+        app.s.execute("timeline.insert_frame", &json!({"count": 19})).unwrap();
+        let layer_id = app.s.layer.0;
+        app.s.execute("timeline.insert_keyframe", &json!({"layer": layer_id, "frame": 10})).unwrap();
+        app.s.execute("element.set_transform", &json!({"x": 200, "y": 140})).unwrap();
+        app.s.execute("timeline.create_tween", &json!({"layer": layer_id, "frame": 0})).unwrap();
+        app.s.set_frame(5);
+        let draw = |app: &mut App, events| {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 900.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let sel: Vec<_> = app.s.selected_elements().into_iter().map(|(_, e)| e.clone()).collect();
+                selection_props(app, ui, &sel[0], &sel, false, &crate::mixed::Mixed::default());
+            });
+            out.textures_delta.clear();
+            app.finish_live_gesture(&ctx);
+            out.platform_output.accesskit_update.unwrap().nodes
+        };
+        let press = |pos, pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE };
+        let escape = || {
+            vec![
+                Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                Event::Key { key: Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ]
+        };
+        let before = app.s.doc.clone();
+        let undo = app.s.history().undo_len();
+        let has_key_at_5 = |app: &App| app.s.timeline().layer(app.s.layer).unwrap().keyframes.iter().any(|k| k.start == 5);
+        assert!(!has_key_at_5(&app), "frame 5 starts inside the classic tween without its own keyframe");
+        for name in ["Position X", "Position Y", "Width", "Height", "Scale width", "Scale height", "Rotation"] {
             draw(&mut app, vec![]);
             let nodes = draw(&mut app, vec![]);
             let b = nodes.iter().find(|(_, n)| n.label() == Some(name)).and_then(|(_, n)| n.bounds()).expect(name);
@@ -6070,14 +6160,37 @@ mod tests {
             draw(&mut app, vec![Event::PointerMoved(at), press(at, true)]);
             draw(&mut app, vec![Event::PointerMoved(at + vec2(30.0, 0.0))]);
             draw(&mut app, vec![Event::PointerMoved(end)]);
-            assert!(app.s.timeline().camera_layer().unwrap().keyframes.iter().any(|k| k.start == 5), "{name} inserted a key");
-            let escape = |pressed| Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
-            draw(&mut app, vec![escape(true), escape(false)]);
+            assert!(has_key_at_5(&app), "{name} inserted a live keyframe at frame 5");
+            draw(&mut app, escape());
             draw(&mut app, vec![press(end, false)]);
             draw(&mut app, vec![]);
-            assert_eq!(app.s.doc, before, "{name} restored the drawing and its original keys");
+            assert_eq!(app.s.doc, before, "{name} reverted the document and removed the tween key");
             assert_eq!(app.s.frame, 5);
-            assert_eq!(app.s.history().undo_len(), undo);
+            assert_eq!(app.s.history().undo_len(), undo, "{name} left no undo step");
+            assert!(!app.s.in_gesture(), "{name} closed its gesture");
+        }
+        // Multi-selection Position X/Y (element.translate path) also reverts cleanly on Escape.
+        app.s.set_frame(0);
+        app.s.execute("draw.rect", &json!({"x": 160, "y": 40, "w": 60, "h": 50, "fill": "#cc3366"})).unwrap();
+        app.s.execute("edit.select_all", &json!({})).unwrap();
+        assert!(app.s.selected_elements().len() >= 2);
+        let multi_before = app.s.doc.clone();
+        let multi_undo = app.s.history().undo_len();
+        for name in ["Position X", "Position Y"] {
+            draw(&mut app, vec![]);
+            let nodes = draw(&mut app, vec![]);
+            let b = nodes.iter().find(|(_, n)| n.label() == Some(name)).and_then(|(_, n)| n.bounds()).expect(name);
+            let at = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            let end = at + vec2(60.0, 0.0);
+            draw(&mut app, vec![Event::PointerMoved(at), press(at, true)]);
+            draw(&mut app, vec![Event::PointerMoved(at + vec2(30.0, 0.0))]);
+            draw(&mut app, vec![Event::PointerMoved(end)]);
+            assert_ne!(app.s.doc, multi_before, "multi-selection {name} moved elements");
+            draw(&mut app, escape());
+            draw(&mut app, vec![press(end, false)]);
+            draw(&mut app, vec![]);
+            assert_eq!(app.s.doc, multi_before, "multi-selection {name} reverted on Escape");
+            assert_eq!(app.s.history().undo_len(), multi_undo, "multi-selection {name} left no undo step");
             assert!(!app.s.in_gesture());
         }
     }
