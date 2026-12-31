@@ -1180,10 +1180,10 @@ impl Session {
             self.provisional = None;
         }
         let Some(g) = &self.gesture else { return };
-        if g.doc == self.doc && g.selection == self.selection {
+        if g.doc == self.doc && g.selection == self.selection && g.floating == self.floating {
             return;
         }
-        let back = Snapshot { label: String::new(), doc: g.doc.clone(), state: g.state, scene: g.scene, editing: g.editing.clone(), frame: g.frame, layer: g.layer, selection: g.selection.clone(), floating: self.floating.clone(), bytes: 0, commands: None };
+        let back = Snapshot { label: String::new(), doc: g.doc.clone(), state: g.state, scene: g.scene, editing: g.editing.clone(), frame: g.frame, layer: g.layer, selection: g.selection.clone(), floating: g.floating.clone(), bytes: 0, commands: None };
         self.rec.truncate(self.gesture_rec);
         self.restore(back);
         self.revision += 1;
