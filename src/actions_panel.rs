@@ -343,7 +343,7 @@ fn script_status(ui: &mut egui::Ui, src: &SourceScript, links: &[anicraft_engine
         Ok(_) => links,
         Err(problems) => problems.as_slice(),
     };
-    ui.caption(text(Type::Body, trn!("Doesn't run: {n} problem", "Doesn't run: {n} problems", problems.len())).color(T.error));
+    ui.selectable_caption(Type::Body, trn!("Doesn't run: {n} problem", "Doesn't run: {n} problems", problems.len()), T.error);
     // A few rows tall, so the code stays in view however many there are.
     egui::ScrollArea::vertical().id_salt("act_script_problems").max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
         for p in problems {
@@ -563,7 +563,7 @@ fn plugin_rows(app: &mut App, ui: &mut egui::Ui, base: &Value, id: &str, entry: 
         });
     });
     if installed.is_none() {
-        ui.caption(text(Type::Caption, tr!("“{id}” isn't installed here: Test Movie says so and plays on.", id = id)).color(T.error));
+        ui.selectable_caption(Type::Caption, tr!("“{id}” isn't installed here: Test Movie says so and plays on.", id = id), T.error);
     }
     ui.caption(text(Type::Caption, tr!("The plug-in runs each time the playhead enters this keyframe, reads where the movie is, and sends actions back. It can't change the document.")));
     if let Some((pid, e)) = pick {
@@ -624,8 +624,7 @@ fn instance_tab(app: &mut App, ui: &mut egui::Ui, e: &Element) {
         use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
         use craft::ui::menu::{Menu, MenuItem};
 
-        // A Craft menu from production's opener: the first event takes the focus when it opens, the arrows, Home
-        // and End rove it, Escape gives the focus back to Add event.
+        // Escape returns focus to Add event.
         let add = ui.action(tr!("Add event"));
         let menu = Menu::new(tr!("Add event")).id(ui.scope_id().with(("anicraft.actions.add_event", e.id.0))).opened_by(&add, Trigger::Press);
         let shown = crate::interface::menu_scope(ui, |ui| {

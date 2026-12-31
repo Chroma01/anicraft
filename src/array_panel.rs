@@ -833,7 +833,7 @@ pub(crate) fn show_timeline_modal(app: &mut App, ctx: &egui::Context) {
         });
         if let Some(error) = &config.error {
             egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                ui.caption(text(Type::Caption, crate::i18n::t_dyn(&error.to_string())));
+                ui.selectable_caption(Type::Caption, crate::i18n::t_dyn(&error.to_string()), T.text_faint);
             });
         }
         if let Some(anicraft_engine::EngineError::ArrayDuration { suggested: Some(frames), .. }) = config.error.as_ref()
@@ -1332,7 +1332,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         }
     }
     if let Some(error) = &state.error {
-        ui.caption(text(Type::Caption, crate::i18n::t_dyn(error)));
+        ui.selectable_caption(Type::Caption, crate::i18n::t_dyn(error), T.text_faint);
     }
 
     ui.add_space(8.0);

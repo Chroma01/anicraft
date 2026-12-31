@@ -974,8 +974,7 @@ fn footer(app: &mut App, ui: &mut egui::Ui, body: Rect, track: Option<&Track>, s
         use craft::ui::contract::{Entry, Trigger};
         use craft::ui::menu::Menu;
 
-        // A Craft menu from production's opener: the first style takes the focus when it opens, the arrows, Home and
-        // End rove the styles, Escape gives the focus back to Add Colour Effect. Style names are shown as written.
+        // Escape returns focus to Add Colour Effect.
         let title = tr!("Add Colour Effect");
         let add = ui.action(title).on_hover_text(tr!("List a colour effect style's properties here; keying one adds it to the tween"));
         let entries: Vec<_> = missing.iter().map(|st| Entry::new(*st, craft::keymap::mnemonic::literal(crate::i18n::t(st.label())))).collect();
@@ -1027,8 +1026,7 @@ fn empty_state(app: &mut App, ui: &mut egui::Ui, body: Rect) {
 mod tests {
     use super::*;
 
-    /// Add Colour Effect opens a Craft menu from production's opener: an accessible click opens it with the styles the
-    /// tween lacks, and picking Tint lists that style's properties (me_styles, me_prop) without keying anything.
+    /// The menu lists styles that the tween does not have. Selecting Tint shows its properties without adding a key.
     #[test]
     fn add_colour_effect_opens_a_menu_of_the_missing_styles_and_lists_the_picked_one() {
         use egui::accesskit::{Action, ActionRequest, NodeId, TreeId, TreeUpdate};

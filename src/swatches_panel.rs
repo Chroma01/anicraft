@@ -225,7 +225,6 @@ fn menu(app: &mut App, ui: &mut egui::Ui, more: &Response) {
     }
     let can_export = !app.s.doc.swatches.is_empty();
     let export = Entry::new(Pick::Export, tr!("Export Swatches…")).enabled(can_export);
-    // Production's hover text showed only on an enabled row (egui's on_hover_text), so a disabled Export has none.
     let export = if can_export { export.description(tr!("Save these swatches as a swatch file (.json) for other documents")) } else { export };
     let entries = [
         Entry::new(Pick::Add, tr!("Add Swatch")),

@@ -158,7 +158,7 @@ fn library_theme(t: Tokens) -> Option<craft::theme::ThemeDef> {
 }
 
 mod controls;
-pub use controls::{Action, EditorUi, Picker, caption, error_notice, hang, hung, radio, radio_group};
+pub use controls::{Action, EditorUi, Picker, caption, disabled_radio_reason, error_notice, hang, hung, radio, radio_group, selectable_caption};
 mod fields;
 pub use fields::{Input, LIVE_EDITS, Number, edit_ended, entered, escaped, number_committed, prefix_scrubbed};
 

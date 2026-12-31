@@ -248,7 +248,11 @@ fn card(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context, i: usize, e: &ani
         crate::interface::caption(ui, (text(Type::Body, name.clone()).color(c)).into(), egui::TextWrapMode::Truncate);
         ui.horizontal(|ui| {
             let note = if missing { tr!("Missing").to_string() } else if e.pinned { tr!("Pinned").to_string() } else { crate::recent::folder_name(&e.path) };
-            crate::interface::caption(ui, (text(if missing || e.pinned { Type::Caption } else { Type::Path }, note).color(T.text_dim)).into(), egui::TextWrapMode::Truncate);
+            if missing || e.pinned {
+                crate::interface::caption(ui, text(Type::Caption, note).color(T.text_dim).into(), egui::TextWrapMode::Truncate);
+            } else {
+                crate::interface::selectable_caption(ui, Type::Path, note, T.text_dim, egui::TextWrapMode::Truncate);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if missing {
                     if ui.compact_action(tr!("Remove")).on_hover_text(tr!("Take it off the list")).clicked() {

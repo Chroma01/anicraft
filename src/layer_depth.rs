@@ -116,7 +116,6 @@ fn layer_row(app: &mut App, ui: &mut egui::Ui, layer: &Layer, frame: u32) {
             app.run("layer.select", json!({"layer": layer.id.0}));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // A Craft toggle in the Label face, as production's toggle_value: a click flips it.
             let attached = layer.attached;
             if ui
                 .choice(attached, text(Type::Label, tr!("Attach")))

@@ -590,9 +590,7 @@ mod tests {
         assert!(app.paint_brush.matches(&stroke_saved), "saved preset matches Paint Brush settings");
     }
 
-    /// The inline rename takes the keyboard when it appears; Escape leaves the preset as it
-    /// was and Enter renames it, once, and either closes the field (production's field asked
-    /// for the keyboard every frame, so neither key could end the rename).
+    /// Rename takes focus once. Escape keeps the name. Enter saves it once. Both keys close the field.
     #[test]
     fn inline_preset_name_cancels_or_commits_once() {
         let ctx = egui::Context::default();

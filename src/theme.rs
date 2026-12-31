@@ -1151,7 +1151,7 @@ pub fn checkbox(ui: &mut egui::Ui, on: &mut bool, label: impl Into<egui::WidgetT
     with_control_edges(ui, |ui| ui.check(on, label))
 }
 
-/// A Craft radio with the selection controls' own edge (production's `radio_value`: the Preferences radios).
+/// Draw the radio outline in the palette colour for selection controls.
 pub fn radio<V: craft::behavior::Value>(ui: &mut egui::Ui, radio: craft::ui::choice::Radio<V>) -> egui::Response {
     with_control_edges(ui, |ui| crate::interface::radio(ui, radio))
 }
@@ -1210,6 +1210,18 @@ pub fn form_row<R>(ui: &mut egui::Ui, label_w: f32, label: &str, add: impl FnOnc
 /// A note that belongs to the controls above it (an explanation, a preview): aligned with the
 /// control column, wrapping within it, never back at the label column.
 pub fn form_note(ui: &mut egui::Ui, label_w: f32, note: impl Into<egui::WidgetText>) {
+    note_row(ui, label_w, |ui| {
+        crate::interface::caption(ui, note.into(), egui::TextWrapMode::Wrap);
+    });
+}
+
+pub fn selectable_note(ui: &mut egui::Ui, label_w: f32, role: Type, value: impl AsRef<str>, ink: Color32) {
+    note_row(ui, label_w, |ui| {
+        crate::interface::selectable_caption(ui, role, value, ink, egui::TextWrapMode::Wrap);
+    });
+}
+
+fn note_row(ui: &mut egui::Ui, label_w: f32, draw: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
         // A horizontal row reserves the interaction height when painted.
         // Reserve it in the group's sizing pass too, even for a one-line
@@ -1217,7 +1229,7 @@ pub fn form_note(ui: &mut egui::Ui, label_w: f32, note: impl Into<egui::WidgetTe
         ui.set_min_height(ui.spacing().interact_size.y);
         // A row puts one item spacing between its label column and the controls.
         ui.add_space(label_w + ui.spacing().item_spacing.x);
-        crate::interface::caption(ui, (note).into(), egui::TextWrapMode::Wrap);
+        draw(ui);
     });
 }
 

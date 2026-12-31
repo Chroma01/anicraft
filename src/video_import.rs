@@ -341,7 +341,7 @@ fn form(app: &App, ui: &mut egui::Ui, d: &mut VideoImport, probe: &Probe) {
     ui.add_space(4.0);
     form_row(ui, FORM_LABEL_DIALOG, tr!("Import as"), |ui| {
         RadioGroup::new(tr!("Import as"), Bind::bound(&mut d.mode)).show(ui, |ui, _| {
-            // Production's radios one under another: a 28 pt row and the 6 pt item spacing (Craft's Stack gap).
+            // Use a 28 pt row and a 6 pt gap between options.
             Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
                 let first = crate::interface::radio(ui, Radio::new(Mode::Frames).label(tr!("Frames in the document"))).on_hover_text(tr!("The video's frames become bitmaps on a new layer, one keyframe each at the document's frame rate, with its sound. They are saved in the document and export with the movie"));
                 if first.clicked() {
@@ -353,10 +353,10 @@ fn form(app: &App, ui: &mut egui::Ui, d: &mut VideoImport, probe: &Probe) {
                     crate::interface::focus(&r);
                 }
                 if can {
-                    r.on_hover_text(tr!("A locked guide layer under your artwork shows the video as you scrub and play. The video stays a file on this computer and is never in the movie or an export"))
+                    r.on_hover_text(tr!("A locked guide layer under your artwork shows the video as you scrub and play. The video stays a file on this computer and is never in the movie or an export"));
                 } else {
-                    r.on_disabled_hover_text(tr!("This file doesn't say how long it is, so it can only come in as frames"))
-                };
+                    crate::interface::disabled_radio_reason(&r, tr!("This file doesn't say how long it is, so it can only come in as frames"));
+                }
             });
         });
     });

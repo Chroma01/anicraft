@@ -678,9 +678,7 @@ mod tests {
         assert!(!app.playing);
     }
 
-    /// Properties › Layer effects › Apply to (ADR 0141) through real clicks: one radio group,
-    /// This keyframe off on an empty frame, and a click on the Whole layer an empty frame shows
-    /// stores it as the scope, as production's egui radios did on every click (panels.rs).
+    /// The frame option is disabled on an empty frame. A click on Whole layer saves that scope.
     #[test]
     fn layer_effects_scope_radios_store_each_click_and_refuse_an_empty_frame() {
         use crate::panels::EffectOf;
@@ -1028,9 +1026,8 @@ mod tests {
         assert_eq!(app.s.doc.stage.fps, 31.0);
     }
 
-    /// The Scale fields are Craft number fields that write production's percentages (its
-    /// `percent` formatter): a whole value without ".0", any other to one decimal. A typed
-    /// negative value is a mirror (#116), one undoable edit, shown as the engine decomposes it.
+    /// Scale shows whole percentages without a decimal. Other values have one decimal place.
+    /// A negative value mirrors the selection in one undo step.
     #[test]
     fn scale_fields_show_whole_percentages_and_take_a_typed_mirror() {
         use egui::{Event, Key, Modifiers};
@@ -1067,7 +1064,6 @@ mod tests {
         assert_eq!(app.s.history_len(), history + 1, "one undoable edit");
         let t = key(&ctx, &mut app, Key::Z, Modifiers::COMMAND).expect("tree after Undo");
         assert!(value(&t, "Scale width").starts_with("100") && value(&t, "Scale height").starts_with("100"), "Undo restores the scale");
-        // A scale that is not whole keeps one decimal, as production writes it.
         app.run("modify.transform", serde_json::json!({"a": 0.3333, "b": 0, "c": 0, "d": 1, "e": 0, "f": 0}));
         frame(&ctx, &mut app, input(1.0));
         let t = frame(&ctx, &mut app, input(1.0)).platform_output.accesskit_update.expect("tree");

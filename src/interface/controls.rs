@@ -14,6 +14,7 @@ use egui::{Color32, Response, TextStyle, TextWrapMode, Ui, Vec2, Widget, WidgetT
 
 pub trait EditorUi {
     fn caption(&mut self, text: impl Into<WidgetText>) -> Response;
+    fn selectable_caption(&mut self, role: Type, value: impl AsRef<str>, ink: Color32) -> Response;
     fn action(&mut self, text: impl Into<WidgetText>) -> Response;
     fn compact_action(&mut self, text: impl Into<WidgetText>) -> Response;
     fn choice(&mut self, selected: bool, text: impl Into<WidgetText>) -> Response;
@@ -28,6 +29,10 @@ pub trait EditorUi {
 impl EditorUi for Ui {
     fn caption(&mut self, text: impl Into<WidgetText>) -> Response {
         caption(self, text.into(), self.wrap_mode())
+    }
+
+    fn selectable_caption(&mut self, role: Type, value: impl AsRef<str>, ink: Color32) -> Response {
+        selectable_caption(self, role, value, ink, self.wrap_mode())
     }
 
     fn action(&mut self, text: impl Into<WidgetText>) -> Response {
@@ -57,50 +62,70 @@ impl EditorUi for Ui {
 
     fn check(&mut self, on: &mut bool, text: impl Into<WidgetText>) -> Response {
         let was = *on;
-        let label = text.into().text().to_owned();
-        let check = Checkbox::new(Bind::bound(on));
-        let mut response = if label.is_empty() {
-            let (id, rect) = self.allocate_space(Vec2::splat(self.spacing().interact_size.y));
-            check.id(id).show_at(self, rect)
-        } else if !egui::containers::menu::is_in_menu(self) {
-            check.label(label.clone()).show(self)
+        let text = text.into();
+        let label = text.text().to_owned();
+        let styled = (!label.is_empty() && !matches!(&text, WidgetText::Text(_)))
+            .then(|| text.into_galley(self, Some(self.wrap_mode()), self.available_width(), TextStyle::Body))
+            .filter(|g| g.job.sections.iter().any(|s| {
+                s.format.font_id != font(Type::Body) || (s.format.color != Color32::PLACEHOLDER && s.format.color != T.text)
+            }));
+        let mut response = if let Some(ref galley) = styled {
+            use craft::ui::contract::{FieldLayout, LabelKind, ShowContainer as _, SideLabel};
+            use craft::ui::layout_components::Row;
+            let row = Row::new().show(self, |ui, cx| {
+                let side = SideLabel::new().layout(FieldLayout::After).kind(LabelKind::Hidden);
+                let check = Checkbox::new(Bind::bound(&mut *on)).label(label.clone());
+                cx.labelled_with(ui, "check", label.clone().into(), side, check, caption_text(galley)).response
+            });
+            row.inner.unwrap_or(row.output)
         } else {
-            // Bound the label when measuring an auto-sized popup. Giving the
-            // label the whole viewport would make a short menu as wide as it.
-            // Craft's box and its gap to the label come from the interface sizes, not egui's icon spacing: bound
-            // the room by what Craft lays out for the same check, or the widest check of a menu wraps its label
-            // below the row. A leaf's measure is the box alone (its label step does not measure), so the row is
-            // the box, the scope's inline gap (Craft's label gap beside a check) and the label in its Body role.
-            let gap = craft::ui::style::StyleCx::of_env(self.ctx(), &craft::ui::runtime::env::Env::of(self)).control().gap;
-            let craft = Checkbox::new(Bind::given(was)).measure_in(self, Proposal::Ideal).x
-                + gap
-                + Text::new(label.clone()).measure_in(self, Proposal::Ideal).x;
-            let width = (self.painter().layout_no_wrap(label.clone(), font(Type::Body), T.text).size().x
-                + self.spacing().icon_width
-                + self.spacing().icon_spacing)
-                .max(craft);
-            let height = self.spacing().interact_size.y;
-            // The menu takes exactly the row in every pass, whatever the Craft check claims inside it: in egui's
-            // sizing pass the row is not justified to the menu's width and the check stood 36.5 pt there (28 laid
-            // out), so the ruler onion menu (eight checks) was measured 68 pt taller than it lays out and its first
-            // frame was placed off. `show` keeps Craft's label step, which paints the label (`show_at` does not).
-            let (_, rect) = self.allocate_space(egui::vec2(width, height));
-            let layout = egui::Layout::left_to_right(egui::Align::Center);
-            let mut row = self.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
-            row.set_min_height(height);
-            check.label(label.clone()).show(&mut row)
-        }
-        .response;
+            let check = Checkbox::new(Bind::bound(on));
+            if label.is_empty() {
+                let (id, rect) = self.allocate_space(Vec2::splat(self.spacing().interact_size.y));
+                check.id(id).show_at(self, rect)
+            } else if !egui::containers::menu::is_in_menu(self) {
+                check.label(label.clone()).show(self)
+            } else {
+                // Bound the label when measuring an auto-sized popup. Giving the
+                // label the whole viewport would make a short menu as wide as it.
+                // Craft's box and its gap to the label come from the interface sizes, not egui's icon spacing: bound
+                // the room by what Craft lays out for the same check, or the widest check of a menu wraps its label
+                // below the row. A leaf's measure is the box alone (its label step does not measure), so the row is
+                // the box, the scope's inline gap (Craft's label gap beside a check) and the label in its Body role.
+                let gap = craft::ui::style::StyleCx::of_env(self.ctx(), &craft::ui::runtime::env::Env::of(self)).control().gap;
+                let craft = Checkbox::new(Bind::given(was)).measure_in(self, Proposal::Ideal).x
+                    + gap
+                    + Text::new(label.clone()).measure_in(self, Proposal::Ideal).x;
+                let width = (self.painter().layout_no_wrap(label.clone(), font(Type::Body), T.text).size().x
+                    + self.spacing().icon_width
+                    + self.spacing().icon_spacing)
+                    .max(craft);
+                let height = self.spacing().interact_size.y;
+                // The menu takes exactly the row in every pass, whatever the Craft check claims inside it: in egui's
+                // sizing pass the row is not justified to the menu's width and the check stood 36.5 pt there (28 laid
+                // out), so the ruler onion menu (eight checks) was measured 68 pt taller than it lays out and its first
+                // frame was placed off. `show` keeps Craft's label step, which paints the label (`show_at` does not).
+                let (_, rect) = self.allocate_space(egui::vec2(width, height));
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                let mut row = self.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+                row.set_min_height(height);
+                check.label(label.clone()).show(&mut row)
+            }
+            .response
+        };
         let edge = self.visuals().widgets.inactive.bg_stroke;
         if edge.width > 0. && !T.control_outline {
             let side = self.spacing().icon_width;
             let square = egui::Rect::from_center_size(response.rect.center(), Vec2::splat(side));
             self.painter().rect_stroke(square, T.rc(), edge, egui::StrokeKind::Inside);
         }
-        if !label.is_empty() {
+        if !label.is_empty() && response.visible() {
             use craft::ui::runtime::memory::sub;
             let caption = sub(sub(response.id, "field"), "label");
             self.ctx().accesskit_node_builder(caption, |node| node.clear_label());
+            if styled.is_some() {
+                self.ctx().accesskit_node_builder(sub(response.id, "content"), |node| node.clear_label());
+            }
         }
         if was != *on {
             response.mark_changed();
@@ -162,6 +187,17 @@ pub fn radio<V: craft::behavior::Value>(ui: &mut Ui, radio: craft::ui::choice::R
     response
 }
 
+/// Craft keeps the ring in `rect` and the clipped ring and label in `interact_rect`.
+pub fn disabled_radio_reason(r: &Response, reason: &str) {
+    if r.enabled() || !r.visible() || craft::ui::runtime::measure::active(&r.ctx) {
+        return;
+    }
+    let mut area = r.clone();
+    area.rect = r.interact_rect;
+    area.on_disabled_hover_text(reason);
+    r.ctx.accesskit_node_builder(r.id, |node| node.set_description(reason));
+}
+
 /// Keep the surrounding form’s spacing for radio labels and notes. Craft’s default row gap pulls notes 4 pt left and changes
 /// where the group wraps. The group remains a single Tab stop.
 pub fn radio_group<T: craft::behavior::Value + 'static, R>(
@@ -177,10 +213,7 @@ pub fn radio_group<T: craft::behavior::Value + 'static, R>(
     })
 }
 
-/// Resolve existing typography roles, including font overrides and coloured
-/// document runs, without flattening data and prose to the same face.
-pub fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
-    let galley = text.into_galley(ui, Some(mode), ui.available_width(), TextStyle::Body);
+fn caption_text(galley: &egui::Galley) -> Text {
     let runs: Vec<_> = galley
         .job
         .sections
@@ -200,10 +233,59 @@ pub fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
             span
         })
         .collect();
+    Text::spans(&runs)
+}
+
+/// Keep the text as the accessible value. Selection and copy include the full text of a shortened line.
+pub fn selectable_caption(ui: &mut Ui, role: Type, value: impl AsRef<str>, ink: Color32, mode: TextWrapMode) -> Response {
+    use craft::theme::variant::Tone;
+    use craft::ui::display::Shade;
+    use craft::ui::primitives::Span;
+    use craft::ui::style::TypeRole;
+    use craft::ui::text::SelectableText;
+
+    let face = match role {
+        Type::Caption | Type::DataSmall | Type::Path | Type::Key => TypeRole::Caption,
+        Type::Data | Type::DataLarge => TypeRole::Mono,
+        Type::Label => TypeRole::Label,
+        Type::Body => TypeRole::Body,
+        Type::Title => TypeRole::Title,
+        Type::Heading => TypeRole::Heading,
+    };
+    let mut span = Span::new(value.as_ref());
+    if matches!(role, Type::Path | Type::Key | Type::DataSmall) {
+        span = span.mono().at_role_size();
+    }
+    let mut text = SelectableText::spans("", vec![span]).role(face);
+    if ink == T.error {
+        text = text.tone(Tone::Bad);
+    } else if ink == T.ok {
+        text = text.tone(Tone::Good);
+    } else if ink == T.text_dim {
+        text = text.shade(Shade::Muted);
+    } else if ink == T.text_faint {
+        text = text.shade(Shade::Faint);
+    }
+    let text = match mode {
+        TextWrapMode::Wrap => text.multiline(),
+        TextWrapMode::Truncate => text.elide(Elide::End),
+        TextWrapMode::Extend => text,
+    };
+    let response = text.show(ui);
+    if !ui.is_sizing_pass() {
+        ui.ctx().accesskit_node_builder(response.id, |node| node.clear_label());
+    }
+    response
+}
+
+/// Resolve existing typography roles, including font overrides and coloured
+/// document runs, without flattening data and prose to the same face.
+pub fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
+    let galley = text.into_galley(ui, Some(mode), ui.available_width(), TextStyle::Body);
     let (id, rect) = ui.allocate_space(galley.size());
     unexposed_while_sizing(ui, rect, id);
     let how = if mode == TextWrapMode::Truncate { Elide::End } else { Elide::Off };
-    let response = Text::spans(&runs).id(id).elide(how).show_at(ui, rect);
+    let response = caption_text(&galley).id(id).elide(how).show_at(ui, rect);
     if response.id != id {
         unexposed_while_sizing(ui, rect, response.id);
     }
@@ -249,8 +331,7 @@ impl Action {
     pub fn choice(selected: bool, label: impl Into<WidgetText>) -> Self {
         Self { selected: Some(selected), ..Self::new(label) }
     }
-    /// A menu row with a check mark (Craft's mark column) for `on`: exposed as a checked menu item with its plain
-    /// label, where production draws a literal "✔ " prefix (menus::check_item).
+    /// The check mark is separate from the accessible name.
     pub fn menu_check(on: bool, label: impl Into<WidgetText>) -> Self {
         Self { check: Some(on), ..Self::new(label) }
     }
@@ -301,10 +382,7 @@ impl Widget for Action {
         if !self.small {
             size.y = size.y.max(ui.spacing().interact_size.y);
         }
-        // A Craft button pads its sides by its own metrics (the control padding, at least its corner round plus the
-        // inline gap: 11 pt at the interface's sizes), not by egui's button_padding. In a rect measured with egui's
-        // padding it elides a short label ("More" -> "M…", "Duplicate Sym…"), so allocate at least the width Craft
-        // measures for the same face. The height stays the host's: rows keep production's pitch.
+        // Reserve the button width that Craft measures to avoid shortening its label. Keep the host row height.
         if !menu {
             let measured = match self.selected {
                 Some(selected) => ToggleButton::new(label.clone(), Bind::given(selected)).measure_in(ui, Proposal::Ideal),
@@ -765,9 +843,7 @@ mod tests {
 
     #[test]
     fn controls_laid_out_in_a_sizing_pass_expose_no_node_until_they_are_shown() {
-        // A new window's first pass is egui's invisible sizing pass, where Craft registers nothing. A name given to a
-        // picker there (Stagger Frames' Padding) made a node without bounds that takes no click, and a lookup by name
-        // found it before the window showed the picker: upstream's stagger tests then clicked nothing.
+        // A picker must not expose an accessible node without bounds during the window sizing pass.
         use crate::a11y::Named as _;
         use egui::accesskit::{Action as A, Role};
         let ctx = egui::Context::default();
@@ -882,8 +958,7 @@ mod tests {
         }
     }
 
-    /// A Craft push button stands production's 28 pt target high (theme::TARGET; sizes.json `size.control.md`),
-    /// and a menu body's rows are as tall as production's menu rows (`size.row.menu`).
+    /// The push button and the menu rows use their respective height tokens.
     #[test]
     fn craft_controls_stand_the_interface_control_height() {
         use craft::ui::contract::{Show as _, ShowContainer as _, Trigger};
@@ -1191,6 +1266,15 @@ mod tests {
     /// The checkbox hit area includes its label.
     #[test]
     fn a_labelled_check_toggles_from_a_click_on_its_label() {
+        check_label_click(false);
+    }
+
+    #[test]
+    fn a_styled_checkbox_label_keeps_its_font_colour_and_click_target() {
+        check_label_click(true);
+    }
+
+    fn check_label_click(styled: bool) {
         let ctx = egui::Context::default();
         crate::interface::install(&ctx);
         crate::theme::apply(&ctx);
@@ -1202,7 +1286,10 @@ mod tests {
             let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
             let mut box_rect = egui::Rect::NOTHING;
             let mut out = ctx.run_ui(input, |ui| {
-                egui::Frame::new().inner_margin(20.).show(ui, |ui| box_rect = ui.check(on, label).rect);
+                egui::Frame::new().inner_margin(20.).show(ui, |ui| {
+                    let text = if styled { crate::theme::text(Type::Caption, label).color(T.text_dim).into() } else { WidgetText::from(label) };
+                    box_rect = ui.check(on, text).rect;
+                });
             });
             out.textures_delta.clear();
             let mut shapes = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
@@ -1210,7 +1297,14 @@ mod tests {
             while let Some(shape) = shapes.pop() {
                 match shape {
                     egui::Shape::Vec(inner) => shapes.extend(inner),
-                    egui::Shape::Text(t) if t.galley.text() == label => text = Some(t.galley.rect.translate(t.pos.to_vec2())),
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        if styled {
+                            let fmt = &t.galley.job.sections[0].format;
+                            assert_eq!(fmt.font_id.size, font(Type::Caption).size);
+                            assert_eq!(fmt.color, T.text_dim);
+                        }
+                        text = Some(t.galley.rect.translate(t.pos.to_vec2()));
+                    }
                     _ => {}
                 }
             }
@@ -1440,9 +1534,7 @@ mod tests {
         assert!(failures.is_empty(), "menu rows that do not show their whole label: {failures:#?}");
     }
 
-    /// The rows of a list of choices in a menu (a Picker's list is an egui-hosted menu) set their labels at one x, as
-    /// production's selectable rows do: a chosen row's mark (an entry checked at a level without values shows a check,
-    /// ui-widgets menu/item.rs `mark`, while an unchosen one shows none) must not push its label past its siblings'.
+    /// The mark column keeps checked and unchecked labels aligned.
     #[test]
     fn choice_rows_in_a_menu_start_their_labels_at_one_x() {
         let ctx = egui::Context::default();
@@ -1731,7 +1823,7 @@ mod tests {
         let (bare, _, bare_label, bare_note) = run(Layout::Bare);
         let (adapter, adapter_box, adapter_label, adapter_note) = run(Layout::Adapter);
         let pitch = |c: &[f32]| (c[1] - c[0], c[2] - c[1]);
-        // Production: the note under the label text (toggle_indent), one pitch per option.
+        // Align the note with the label text.
         assert!((production_note - production_label).abs() < 0.5, "production note {production_note} label {production_label}");
         // A bare Craft RadioGroup uses 2 pt less per gap (two gaps an option) and puts the note left of the label.
         let (p, b) = (pitch(&production), pitch(&bare));
@@ -1907,8 +1999,7 @@ mod tests {
         ctx.enable_accesskit();
         crate::interface::install(&ctx);
         crate::theme::apply(&ctx);
-        // 0: production's egui radios; 1: a Craft Row with its default gap; 2: the Row with Gap::Inline.
-        // Returns (gap from the first option's text end to the second radio, gap from the first radio's box to its text).
+        // Compare the gaps for egui radios, the default Craft row and `Gap::Inline`.
         let run = |layout: u8| {
             let mut pick = 0u8;
             let mut rects: Vec<egui::Rect> = Vec::new();
@@ -2097,7 +2188,7 @@ mod tests {
             // The ring a helper paints: Craft's own primitive on the box (the square, fully rounded, stroked inside).
             let ring = |b: egui::Rect, c: Color32| (egui::Stroke::new(1.0, c), egui::StrokeKind::Inside, egui::CornerRadius::from(b.width() / 2.0));
             let faded = |c: Color32| c.gamma_multiply(ctx.global_style().visuals.disabled_alpha());
-            // Production's strokes, from the palette (theme::restyle and with_control_edges), not from the visuals.
+            // The palette supplies the control strokes.
             let (plain_rest, plain_hover) = match palette {
                 Palette::Graphite => (None, None),
                 Palette::Light => (Some(T.border), None),
@@ -2132,8 +2223,7 @@ mod tests {
                     assert_eq!(added(&edges, &bare, *b), want.into_iter().collect::<Vec<_>>(), "{palette:?} {kind:?}: radio {i} (box {b:?}) at rest");
                     assert!(circles.iter().all(|c| c.distance(b.center()) > 0.01), "{palette:?} {kind:?}: no egui circle stroke on radio {i}");
                 }
-                // Under the pointer: the visuals' hovered stroke (production's with_control_edges: the dim ink), over what
-                // Craft's bare radio paints under the pointer.
+                // The hovered border uses the dim text colour.
                 let over = boxes[1].center();
                 run(vec![egui::Event::PointerMoved(over)], &mut pick, Kind::Bare);
                 let (_, _, bare_over, _) = run(vec![], &mut pick, Kind::Bare);
@@ -2694,6 +2784,40 @@ mod tests {
         let (_, _, _, _, menu_a, menu_b) = run(vec![]);
         assert!(clicked_a && !clicked_b, "in-row secondary click hits Step 1 only");
         assert!(menu_a && !menu_b, "in-row secondary click opened Step 1's context menu");
+    }
+
+    #[test]
+    fn disabled_radio_explains_itself_over_its_label() {
+        use craft::ui::choice::{Radio, RadioGroup};
+        use craft::ui::contract::ShowContainer as _;
+        use egui::accesskit::Role;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let reason = "A mask layer is required";
+        let mut ring = egui::Rect::NOTHING;
+        let mut draw = |time, events| {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { time: Some(time), events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                RadioGroup::new("Type", Bind::given(false)).show(ui, |ui, _| {
+                    let r = radio(ui, Radio::new(true).label("Masked").enabled(false));
+                    ring = r.rect;
+                    disabled_radio_reason(&r, reason);
+                });
+            });
+            (ring, out.platform_output.accesskit_update.unwrap().nodes)
+        };
+        draw(0.0, vec![]);
+        let (ring, nodes) = draw(0.1, vec![]);
+        let label = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Label && (n.label() == Some("Masked") || n.value() == Some("Masked"))).unwrap();
+        let b = label.bounds().unwrap();
+        let at = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        assert!(!ring.contains(at));
+        assert!(nodes.iter().any(|(_, n)| n.role() == Role::RadioButton && n.is_disabled() && n.description() == Some(reason)));
+        draw(0.2, vec![egui::Event::PointerMoved(at)]);
+        assert!((1..=15).any(|i| draw(0.2 + f64::from(i) * 0.1, vec![]).1.iter().any(|(_, n)| n.label() == Some(reason) || n.value() == Some(reason))));
     }
 
     /// Hovering a disabled toggle or disabled radio must not draw the active hovered border stroke.

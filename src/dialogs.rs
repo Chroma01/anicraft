@@ -902,7 +902,7 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
 
             });
             ui.rule();
-            ui.caption(text(Type::Caption, tr!("{os} · settings stored in {place}", os = crate::platform::OS.name(), place = crate::platform::settings_place())));
+            ui.selectable_caption(Type::Caption, tr!("{os} · settings stored in {place}", os = crate::platform::OS.name(), place = crate::platform::settings_place()), T.text_faint);
         });
     a11y::name_title_bar(&shown, title);
     if reset_confirms {
@@ -993,7 +993,7 @@ fn licenses(app: &mut App, ctx: &egui::Context) {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 for (title, body) in NOTICES {
                     egui::CollapsingHeader::new(crate::i18n::t(title)).id_salt(("notice", *title)).default_open(*title == "NOTICE").show(ui, |ui| {
-                        crate::interface::caption(ui, (text(Type::Path, *body)).into(), egui::TextWrapMode::Wrap);
+                        crate::interface::selectable_caption(ui, Type::Path, *body, T.text, egui::TextWrapMode::Wrap);
                     });
                 }
             });
@@ -1213,7 +1213,7 @@ fn shortcut_sheet(app: &mut App, ctx: &egui::Context) {
                 });
             } else if let Some((msg, err)) = &st.notice {
                 ui.horizontal(|ui| {
-                    ui.caption(text(Type::Label, msg.clone()).color(if *err { T.error } else { T.ok }));
+                    ui.selectable_caption(Type::Label, msg.as_str(), if *err { T.error } else { T.ok });
                     if let Some((cap, _, _)) = &st.steal {
                         if ui.action(tr!("Use it for {action}", action = action_label(&app.keymap, cap.id))).clicked() {
                             acts.push(SheetAct::Steal);

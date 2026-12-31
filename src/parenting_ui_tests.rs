@@ -160,9 +160,7 @@ fn every_dot_is_a_named_button_and_its_menu_picks_the_parent_without_a_pointer()
     assert!(named(&nodes, "Parent of Hand: Forearm").is_some(), "the dot says what it follows");
 }
 
-/// The parent menu ticks the current parent as a checked menu item named by its plain label, as every check row of
-/// a menu is in the port; production announced its drawn "✔ " prefix in an ordinary item's name.
-/// Choosing a candidate by its checked item parents the layer, and the tick follows the choice.
+/// The checked menu item names the current parent. Selecting a different parent moves the check mark.
 #[test]
 fn the_parent_menu_ticks_its_choice_as_a_checked_menu_item() {
     let (mut app, ctx) = opened();

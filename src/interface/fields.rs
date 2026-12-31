@@ -435,11 +435,7 @@ impl<'a> Input<'a> {
         }
         self
     }
-    /// Opens ready to type over what it offers (a name to change, a default name; #196, #322), as production's
-    /// dialogs opened their egui name field with `theme::focus_selected`: in the pass `once` is true the field takes
-    /// the keyboard as [`Self::focus_once`] does and selects its whole text, so typing replaces it and the arrow keys
-    /// still edit it. Craft keeps a select asked for in the pass that brings the focus. Same one-shot rule as
-    /// `focus_once`.
+    /// When `once` is true, give the field focus and select its text. Typing replaces the offered name.
     pub fn focus_selected_once(mut self, once: bool) -> Self {
         self.field = self.field.select_all(once);
         self.focus_once(once)
@@ -532,8 +528,7 @@ pub fn edit_ended(response: &Response) -> bool {
     ctx.data(|d| d.get_temp::<u64>(response.id.with("edit_ended"))) == Some(ctx.cumulative_pass_nr())
 }
 
-/// The edit that ends in this pass ([`edit_ended`]) was left with Escape: a draft the caller drops, as production's
-/// egui fields dropped it on the Escape that took their focus (the Library's inline rename).
+/// True if Escape ended the edit in this pass. The caller can discard its draft.
 pub fn escaped(response: &Response) -> bool {
     let ctx = &response.ctx;
     ctx.data(|d| d.get_temp::<u64>(response.id.with("escaped"))) == Some(ctx.cumulative_pass_nr())

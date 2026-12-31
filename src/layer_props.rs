@@ -187,10 +187,10 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             }
             let masked = can_mask || d.ty == "masked";
             let guided = can_guide || d.ty == "guided";
-            // The note goes under the list, as it did under the egui radios.
+            // Keep the note below the options.
             ui.vertical(|ui| {
                 RadioGroup::new(tr!("Type"), Bind::bound(&mut d.ty)).show(ui, |ui, _| {
-                    // Production's radios one under another: a 28 pt row and the 6 pt item spacing (Craft's Stack gap).
+                    // Use a 28 pt row and a 6 pt gap between options.
                     Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
                         for (k, name) in types() {
                             let allowed = match k {
@@ -200,7 +200,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                             };
                             let r = crate::interface::radio(ui, Radio::new(k.to_owned()).label(name).enabled(allowed));
                             if !allowed {
-                                r.on_disabled_hover_text(if k == "masked" {
+                                crate::interface::disabled_radio_reason(&r, if k == "masked" {
                                     tr!("Only a layer right under a mask layer can be masked")
                                 } else {
                                     tr!("Only a layer right under a motion guide can be guided")
@@ -215,8 +215,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         if d.ty == "mask" {
             form_row(ui, FORM_LABEL_DIALOG, tr!("Mask type"), |ui| {
                 RadioGroup::new(tr!("Mask type"), Bind::bound(&mut d.mask)).show(ui, |ui, _| {
-                    // Production's egui radios in a horizontal row stood the 8 pt item spacing apart (Gap::Inline);
-                    // the Row's default Gap::Row (4 pt) put each label nearer the next radio than its own.
+                    // Leave 8 pt between options to keep each label closer to its own radio.
                     Row::new().gap(Gap::Inline).show(ui, |ui, _| {
                         for (k, name, what) in mask_types() {
                             crate::interface::radio(ui, Radio::new(k.to_owned()).label(name)).on_hover_text(what);
@@ -254,9 +253,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         if let Some((path, missing)) = &video {
             form_row(ui, FORM_LABEL_DIALOG, tr!("Reference video"), |ui| {
                 ui.vertical(|ui| {
-                    crate::interface::caption(ui, (text(Type::Data, path.as_str())).into(), egui::TextWrapMode::Truncate).on_hover_text(path.as_str());
+                    crate::interface::selectable_caption(ui, Type::Data, path.as_str(), T.text, egui::TextWrapMode::Truncate).on_hover_text(path.as_str());
                     if *missing {
-                        ui.caption(text(Type::Caption, tr!("This file is missing. Relink it to show the video again.")).color(T.error));
+                        ui.selectable_caption(Type::Caption, tr!("This file is missing. Relink it to show the video again."), T.error);
                     }
                     ui.horizontal(|ui| {
                         if ui.action(tr!("Relink…")).on_hover_text(tr!("Choose the video file again: where it moved to, or another video")).clicked() {

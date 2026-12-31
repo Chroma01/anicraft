@@ -334,14 +334,14 @@ fn manager(app: &mut App, ctx: &egui::Context) {
             let line = if m.author.is_empty() { format!("{} · {kb} KB", m.id) } else { tr!("by {author} · {id} · {size} KB", author = m.author, id = m.id, size = kb) };
             ui.caption(text(Type::Caption, line));
             if let Some(src) = p.source() {
-                ui.caption(text(Type::Path, src.display().to_string()).color(T.text_faint));
+                ui.selectable_caption(Type::Path, src.display().to_string(), T.text_faint);
             }
             ui.rule();
         }
         ui.add_space(4.0);
         let folder = app.s.plugins.folder().map(|f| f.to_path_buf());
         form_row(ui, 96.0, tr!("Folder"), |ui| {
-            ui.caption(text(Type::Path, folder.as_ref().map_or_else(|| tr!("none").to_string(), |f| f.display().to_string())));
+            ui.selectable_caption(Type::Path, folder.as_ref().map_or_else(|| tr!("none").to_string(), |f| f.display().to_string()), T.text);
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {

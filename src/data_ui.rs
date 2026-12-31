@@ -304,7 +304,6 @@ pub fn instance_section(app: &mut App, ui: &mut egui::Ui, el: ElementId) {
             use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
             use craft::ui::menu::{Menu, MenuItem};
 
-            // Production's opener, disabled as it was with no table or nothing left to bind; a Craft menu from it.
             let bind = ui.add_enabled_ui(has_tables && !free.is_empty(), |ui| ui.action(tr!("Bind to Data"))).inner;
             let bind = bind.on_hover_text(tr!("A column of a data table drives one of this instance's properties, frame by frame"));
             let menu = Menu::new(tr!("Bind to Data")).id(ui.scope_id().with(("anicraft.data.bind", el.0))).opened_by(&bind, Trigger::Press);

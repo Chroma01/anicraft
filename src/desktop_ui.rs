@@ -161,12 +161,12 @@ pub enum Act {
 /// Preferences › About: this copy's version and mode, every folder it keeps things in, and on
 /// an AppImage the applications menu entry.
 pub fn about(app: &App, ui: &mut egui::Ui, label_w: f32) -> Option<Act> {
-    use crate::theme::{form_note, form_row};
+    use crate::theme::{form_row, selectable_note};
     let mut act = None;
     let place = crate::platform::placement();
     form_row(ui, label_w, tr!("Version"), |ui| {
-        ui.caption(text(Type::Data, env!("ANICRAFT_BUILT_VERSION")));
-        ui.caption(text(Type::Caption, crate::platform::OS.name()));
+        ui.selectable_caption(Type::Data, env!("ANICRAFT_BUILT_VERSION"), T.text);
+        ui.selectable_caption(Type::Caption, crate::platform::OS.name(), T.text_faint);
     });
     form_row(ui, label_w, tr!("This copy"), |ui| {
         let mode = if crate::platform::WEB {
@@ -181,7 +181,7 @@ pub fn about(app: &App, ui: &mut egui::Ui, label_w: f32) -> Option<Act> {
         ui.caption(text(Type::Body, mode));
     });
     if let Some((dir, why)) = &place.unwritable {
-        form_note(ui, label_w, text(Type::Caption, tr!("This copy is portable, but {path} can't be written ({error}), so your user folder is used instead.", path = dir.display(), error = why)).color(T.error));
+        selectable_note(ui, label_w, Type::Caption, tr!("This copy is portable, but {path} can't be written ({error}), so your user folder is used instead.", path = dir.display(), error = why), T.error);
     }
     for (name, dir) in crate::platform::places() {
         let Some(dir) = dir else { continue };
@@ -190,7 +190,7 @@ pub fn about(app: &App, ui: &mut egui::Ui, label_w: f32) -> Option<Act> {
             if ui.add_enabled(there, crate::interface::Action::new(text(Type::Body, tr!("Open")))).on_disabled_hover_text(tr!("Not made yet")).clicked() {
                 act = Some(Act::Open(dir.clone()));
             }
-            crate::interface::caption(ui, (text(Type::Path, dir.display().to_string()).color(if there { T.text } else { T.text_faint })).into(), egui::TextWrapMode::Wrap);
+            crate::interface::selectable_caption(ui, Type::Path, dir.display().to_string(), if there { T.text } else { T.text_faint }, egui::TextWrapMode::Wrap);
         });
     }
     if let Some(d) = &app.desktop {
@@ -203,7 +203,7 @@ pub fn about(app: &App, ui: &mut egui::Ui, label_w: f32) -> Option<Act> {
                     Entry::Other(other, _) => (tr!("The menu starts another AppImage: {path}", path = other.display()), Some((tr!("Use This Copy"), Act::Add))),
                     Entry::Foreign => (tr!("A menu entry of AniCraft's name that AniCraft didn't add is there; it is left as it is").to_string(), None),
                 };
-                crate::interface::caption(ui, (text(Type::Body, state)).into(), egui::TextWrapMode::Wrap);
+                crate::interface::selectable_caption(ui, Type::Body, state, T.text, egui::TextWrapMode::Wrap);
                 ui.horizontal(|ui| {
                     if let Some((label, a)) = button
                         && ui.action(text(Type::Body, label)).clicked()
@@ -214,7 +214,7 @@ pub fn about(app: &App, ui: &mut egui::Ui, label_w: f32) -> Option<Act> {
                         act = Some(Act::Remove);
                     }
                 });
-                crate::interface::caption(ui, (text(Type::Path, d.data_home.display().to_string()).color(T.text_faint)).into(), egui::TextWrapMode::Wrap);
+                crate::interface::selectable_caption(ui, Type::Path, d.data_home.display().to_string(), T.text_faint, egui::TextWrapMode::Wrap);
             });
         });
     }

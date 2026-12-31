@@ -748,10 +748,8 @@ mod tests {
         assert_eq!(all.len(), 216, "no colour twice");
     }
 
-    /// The hex field (a Craft input, as production's egui field): a click gives it the keyboard
-    /// (egui's text focus too, which the array preview reads), each typed text that reads as a
-    /// colour is taken at once, an unreadable one changes nothing, and Escape leaves the field
-    /// showing the colour it holds.
+    /// The array preview reads the text focus of the hex field. A valid colour applies as the user types.
+    /// Invalid text does not change the colour. Escape shows the current colour.
     #[test]
     fn the_hex_field_takes_each_typed_colour_and_drops_an_unreadable_one() {
         use egui::accesskit::{Node, Role, TreeUpdate};

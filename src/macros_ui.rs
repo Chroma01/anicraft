@@ -206,10 +206,10 @@ fn save_window(app: &mut App, ctx: &egui::Context) {
                         ui.caption(text(Type::Body, step_label(&st.label)));
                         match (&st.refused, &st.note) {
                             (Some(why), _) => {
-                                ui.caption(text(Type::Caption, tr!("can't be kept: {why}", why = crate::i18n::t_dyn(why))).color(T.error));
+                                ui.selectable_caption(Type::Caption, tr!("can't be kept: {why}", why = crate::i18n::t_dyn(why)), T.error);
                             }
                             (None, Some(note)) => {
-                                ui.caption(text(Type::Caption, crate::i18n::t_dyn(note)).color(T.text_dim));
+                                ui.selectable_caption(Type::Caption, crate::i18n::t_dyn(note), T.text_dim);
                             }
                             (None, None) => {}
                         }
@@ -392,14 +392,14 @@ fn manage_window(app: &mut App, ctx: &egui::Context) {
             });
         }
         for (file, why) in &app.macros.problems {
-            ui.caption(text(Type::Caption, tr!("{file} isn't a saved command: {why}", file = file, why = crate::i18n::t_dyn(why))).color(T.error));
+            ui.selectable_caption(Type::Caption, tr!("{file} isn't a saved command: {why}", file = file, why = crate::i18n::t_dyn(why)), T.error);
         }
         ui.rule();
         ui.horizontal(|ui| {
             if ui.action(tr!("Add from File…")).on_hover_text(tr!("Copy a saved command someone shared into your commands")).clicked() {
                 app.invoke("macro.import");
             }
-            ui.caption(text(Type::Path, dir.display().to_string()).color(T.text_faint));
+            ui.selectable_caption(Type::Path, dir.display().to_string(), T.text_faint);
         });
         ui.caption(text(Type::Caption, tr!("Saved commands are small JSON files: share one by sending it; Commands › Run Command… runs a file without adding it.")));
     });

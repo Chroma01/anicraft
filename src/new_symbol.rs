@@ -206,9 +206,7 @@ mod tests {
         assert_eq!(app.s.editing_symbol(), Some(sym.id));
     }
 
-    /// The Name field opens holding the keyboard with the offered name selected, as production's egui field did
-    /// (`theme::focus_selected`, #196): typing replaces the name and Enter in the field creates the symbol. Escape
-    /// from the focused field still cancels the dialog and creates nothing.
+    /// The Name field opens with its text selected. Enter creates the symbol. Escape cancels the dialog.
     #[test]
     fn the_name_opens_selected_so_typing_replaces_it_and_escape_from_it_cancels() {
         let ctx = egui::Context::default();

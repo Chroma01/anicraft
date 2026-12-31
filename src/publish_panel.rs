@@ -406,12 +406,12 @@ fn output_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat) {
             app.publish.output_edit = None;
         }
     }
-    let note = match (&checked, &base) {
-        (Err(e), _) => text(Type::Caption, crate::i18n::t_dyn(e)).color(T.error),
-        (Ok(rel), Ok((dir, _))) => text(Type::Path, dir.join(rel).display().to_string()).color(T.text_dim),
-        (Ok(rel), Err(_)) => text(Type::Caption, tr!("{path}, beside the document once it is saved", path = rel.display().to_string())),
+    let (role, note, ink) = match (&checked, &base) {
+        (Err(e), _) => (Type::Caption, crate::i18n::t_dyn(e).into_owned(), T.error),
+        (Ok(rel), Ok((dir, _))) => (Type::Path, dir.join(rel).display().to_string(), T.text_dim),
+        (Ok(rel), Err(_)) => (Type::Caption, tr!("{path}, beside the document once it is saved", path = rel.display().to_string()), T.text_faint),
     };
-    form_note(ui, FORM_LABEL_DIALOG, note);
+    crate::theme::selectable_note(ui, FORM_LABEL_DIALOG, role, note, ink);
 }
 
 /// A setting changed: kept in the document (drags coalesce into one undo step).
@@ -553,7 +553,7 @@ fn encoding_rows(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, v: &VideoSe
         form_note(ui, FORM_LABEL_DIALOG, text(Type::Caption, tr!("Automatic with AniCraft's own MP4 encoder: quality 14, High profile and a keyframe at least every 2 seconds. ffmpeg has its own.")));
     }
     if let Some(why) = e.problem(container) {
-        form_note(ui, FORM_LABEL_DIALOG, text(Type::Caption, tr!("Publish can't make this video yet: {why}", why = problem_text(why))).color(T.error));
+        crate::theme::selectable_note(ui, FORM_LABEL_DIALOG, Type::Caption, tr!("Publish can't make this video yet: {why}", why = problem_text(why)), T.error);
     } else if container == Some(VideoContainer::Mp4)
         && let Some(why) = e.needs_ffmpeg()
     {
@@ -967,7 +967,7 @@ fn job_rows(ui: &mut egui::Ui, job: &Job) {
             } else {
                 ui.caption(text(Type::Label, tr!("Waiting")));
             }
-            ui.caption(text(Type::Path, file.as_str()).color(T.text_dim));
+            ui.selectable_caption(Type::Path, file.as_str(), T.text_dim);
         });
     }
 }
@@ -996,27 +996,27 @@ fn report_rows(ui: &mut egui::Ui, r: &Report) {
                 ui.caption(text(Type::Label, s).color(c));
                 let files: Vec<String> = o.files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
                 if !files.is_empty() {
-                    ui.caption(text(Type::Path, files.join(", ")).color(T.text_dim));
+                    ui.selectable_caption(Type::Path, files.join(", "), T.text_dim);
                 }
             });
             if !o.message.is_empty() {
                 // The exporter's English, translated when a catalog has it.
                 ui.horizontal(|ui| {
                     ui.add_space(128.0);
-                    crate::interface::caption(ui, (text(Type::Caption, sentence(&crate::i18n::t_dyn(&o.message)))).into(), egui::TextWrapMode::Wrap);
+                    crate::interface::selectable_caption(ui, Type::Caption, sentence(&crate::i18n::t_dyn(&o.message)), T.text_faint, egui::TextWrapMode::Wrap);
                 });
             }
             if !o.warning.is_empty() && o.warning != o.message {
                 // Artwork was left out: the picture is partial, and the report says so.
                 ui.horizontal(|ui| {
                     ui.add_space(128.0);
-                    crate::interface::caption(ui, text(Type::Caption, sentence(&crate::i18n::t_dyn(&o.warning))).into(), egui::TextWrapMode::Wrap);
+                    crate::interface::selectable_caption(ui, Type::Caption, sentence(&crate::i18n::t_dyn(&o.warning)), T.text_faint, egui::TextWrapMode::Wrap);
                 });
             }
         }
     });
     if let Some(dir) = r.files().first().and_then(|f| f.parent()).filter(|d| !d.as_os_str().is_empty()) {
-        ui.caption(text(Type::Caption, tr!("In {folder}", folder = dir.display().to_string())));
+        ui.selectable_caption(Type::Caption, tr!("In {folder}", folder = dir.display().to_string()), T.text_faint);
     }
 }
 
@@ -1084,7 +1084,6 @@ mod tests {
 
     #[test]
     fn a_report_shows_its_left_out_warning_as_wrapped_caption_text_under_the_message() {
-        // Upstream #1124 added the warning line as an egui label; it is the same Craft caption as the message above it.
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         crate::interface::install(&ctx);

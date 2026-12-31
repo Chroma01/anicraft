@@ -263,7 +263,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     Kind::Optimize | Kind::Smooth | Kind::Straighten => ("", ""),
                 };
                 RadioGroup::new(tr!("Direction"), Bind::bound(&mut d.values.inset)).show(ui, |ui, _| {
-                    // Production's radios one under another: a 28 pt row and the 6 pt item spacing (Craft's Stack gap).
+                    // Use a 28 pt row and a 6 pt gap between options.
                     Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
                         crate::interface::radio(ui, Radio::new(false).label(tr!("Expand"))).on_hover_text(out);
                         crate::interface::radio(ui, Radio::new(true).label(tr!("Inset"))).on_hover_text(inward);

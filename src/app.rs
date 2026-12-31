@@ -5244,7 +5244,7 @@ impl App {
             egui::Grid::new("files").num_columns(3).spacing([10.0, 6.0]).striped(true).show(ui, |ui| {
                 for (label, path) in &entries {
                     ui.caption(theme::text(theme::Type::Body, *label).strong());
-                    ui.caption(theme::text(theme::Type::Path, path.display().to_string()).color(if path.exists() { T.text } else { T.text_faint }));
+                    ui.selectable_caption(theme::Type::Path, path.display().to_string(), if path.exists() { T.text } else { T.text_faint });
                     if ui.add_enabled(path.exists(), crate::interface::Action::new(tr!("Open"))).named(&tr!("Open {label}", label = label)).clicked() {
                         opened = Some(open_in_system(path));
                     }
@@ -5252,7 +5252,7 @@ impl App {
                 }
                 let doc = self.s.path.as_ref().map_or_else(|| tr!("not saved yet (File › Save)").to_string(), |p| p.display().to_string());
                 ui.caption(theme::text(theme::Type::Body, tr!("Current document")).strong());
-                ui.caption(theme::text(theme::Type::Path, doc));
+                ui.selectable_caption(theme::Type::Path, doc, T.text);
                 ui.end_row();
             });
             ui.add_space(4.0);

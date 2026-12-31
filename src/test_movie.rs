@@ -312,7 +312,7 @@ pub fn output_panel(app: &mut App, ui: &mut egui::Ui) {
             for (tick, line) in lines.iter() {
                 ui.horizontal(|ui| {
                     ui.caption(text(Type::DataSmall, format!("{tick:>5}")).color(T.text_faint));
-                    ui.caption(text(Type::Data, line.as_str()));
+                    ui.selectable_caption(Type::Data, line.as_str(), T.text);
                 });
             }
         });
@@ -643,7 +643,7 @@ fn body(tm: &mut TestMovie, plugins: &anicraft_engine::plugins::Registry, out: &
         // time they pass; the Output's first lines say which and why.
         if tm.skipped > 0 {
             let what = trn!("{n} frame script doesn't run", "{n} frame scripts don't run", tm.skipped);
-            ui.caption(text(Type::Caption, what).color(T.error)).on_hover_text(tr!("Kept with the document, but outside the ActionScript 3.0 subset AniCraft runs (or on a timeline that doesn't run scripts). The first Output lines say why; the Actions panel shows each problem in place."));
+            ui.selectable_caption(Type::Caption, what, T.error).on_hover_text(tr!("Kept with the document, but outside the ActionScript 3.0 subset AniCraft runs (or on a timeline that doesn't run scripts). The first Output lines say why; the Actions panel shows each problem in place."));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add_enabled(n > 0, crate::interface::Action::new(tr!("Clear"))).clicked() {
@@ -660,7 +660,7 @@ fn body(tm: &mut TestMovie, plugins: &anicraft_engine::plugins::Registry, out: &
             for (tick, line) in &tm.movie.output {
                 ui.horizontal(|ui| {
                     ui.caption(text(Type::DataSmall, format!("{tick:>5}")).color(T.text_faint));
-                    ui.caption(text(Type::Data, line.as_str()));
+                    ui.selectable_caption(Type::Data, line.as_str(), T.text);
                 });
             }
         });
@@ -802,6 +802,38 @@ mod tests {
 
     fn lines(app: &App) -> Vec<String> {
         app.test_movie.as_ref().map(|t| t.movie.output.iter().map(|(_, l)| l.clone()).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn dragging_across_an_output_line_copies_its_text() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some("unused.png".into()));
+        let line = "trace: missing symbol";
+        app.output_log.push((2, line.into()));
+        app.show_panel(crate::dock::Panel::Output);
+        let mut draw = |events| {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 940.0))), ..Default::default() };
+            ctx.run_ui(input, |ui| app.frame(ui)).platform_output
+        };
+        draw(vec![]);
+        let tree = draw(vec![]).accesskit_update.unwrap();
+        let bounds = tree.nodes.iter().find(|(_, n)| n.value() == Some(line)).and_then(|(_, n)| n.bounds()).expect("output line");
+        let y = ((bounds.y0 + bounds.y1) / 2.0) as f32;
+        let left = egui::pos2(bounds.x0 as f32 + 0.5, y);
+        let right = egui::pos2(bounds.x1 as f32 - 0.5, y);
+        let press = |pos, pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE };
+        draw(vec![Event::PointerMoved(left), press(left, true)]);
+        draw(vec![Event::PointerMoved(right)]);
+        draw(vec![press(right, false)]);
+        let commands = draw(vec![Event::Copy]).commands;
+        let copied = commands.iter().rev().find_map(|c| match c {
+            egui::OutputCommand::CopyText(s) => Some(s.as_str()),
+            _ => None,
+        });
+        assert_eq!(copied, Some(line));
     }
 
     #[test]

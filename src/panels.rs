@@ -536,7 +536,7 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(status) = crate::remote::agents_status(app) {
                 if let Some(problem) = status.problem.as_ref().filter(|p| !matches!(p, craft_automation::agents::LinkProblem::NotAllowed)) {
-                    ui.caption(text(Type::Label, tr!("AI agents can't connect")).color(T.error)).on_hover_text(problem.to_string());
+                    ui.selectable_caption(Type::Label, tr!("AI agents can't connect"), T.error).on_hover_text(problem.to_string());
                     ui.add_space(12.0);
                 } else if status.port.is_some() {
                     ui.caption(text(Type::Label, tr!("AI agents on")).color(T.text_faint))
@@ -570,7 +570,11 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                     Some(s) => (s.text.as_str(), if s.error { T.error } else { T.ok }),
                     None => (crate::i18n::t(app.tool.hint()), color(Type::Label)),
                 };
-                let r = crate::interface::caption(ui, (text(Type::Label, line).color(colour)).into(), egui::TextWrapMode::Truncate);
+                let r = if msg.is_some() {
+                    crate::interface::selectable_caption(ui, Type::Label, line, colour, egui::TextWrapMode::Truncate)
+                } else {
+                    crate::interface::caption(ui, text(Type::Label, line).color(colour).into(), egui::TextWrapMode::Truncate)
+                };
                 // Screen readers announce what an action did ("Deleted layer — Ctrl+Z to undo")
                 // without moving focus (a polite live region).
                 ui.ctx().accesskit_node_builder(r.id, |n| n.set_live(egui::accesskit::Live::Polite));
@@ -623,25 +627,30 @@ pub(crate) fn live(app: &mut App, label: &str, id: &str, p: Value) {
 /// fields): selected raw shapes then float where they land and merge with the drawing under
 /// them once deselected, as after a move on the stage (ADR 0122, #571).
 /// A refused edit (a scale of zero) moved nothing, so it leaves the selection as it was.
-fn live_move(app: &mut App, label: &str, id: &str, p: Value) {
-    let owner = crate::app::LiveGesture { viewport: app.drawing_viewport, widget: None, state: None };
-    if app.s.in_gesture() && app.live_gesture.is_some_and(|g| g.widget.is_some() || g.viewport != owner.viewport) {
-        app.s.end_gesture();
-    }
-    app.s.begin_gesture(label);
-    app.live_gesture = Some(owner);
+fn move_selection(app: &mut App, id: &str, p: Value) {
     if app.run(id, p).is_some() {
         app.drop_raw();
     }
 }
 
-/// Runs one live update of a revertible field gesture owned by `resp`: reverts to the gesture's
-/// start only when `resp` already owns the open gesture and nothing else has changed the document
-/// since its own last change; a playhead move alone keeps the gesture open without calling
-/// `revert_gesture()` (so playback is not pulled back), while Escape reverts the whole gesture.
-fn with_field_gesture(app: &mut App, ui: &egui::Ui, resp: &egui::Response, label: &str, apply: impl FnOnce(&mut App)) {
-    let viewport = ui.ctx().viewport_id();
-    let widget = (resp.id, crate::interface::prefix_scrubbed(ui.ctx(), resp.id));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldBasis {
+    Start,
+    Current,
+}
+
+/// Move and resize commands use deltas from the geometry shown in this pass.
+fn transform_fields(app: &mut App, fields: &[&egui::Response], label: &str, apply: impl FnOnce(&mut App)) {
+    let mut responses = fields.iter().copied();
+    if let Some(r) = responses.clone().find(|r| crate::interface::escaped(r)).or_else(|| responses.find(|r| r.changed())) {
+        with_field_gesture(app, r, label, FieldBasis::Current, apply);
+    }
+}
+
+/// Only the viewport and field that made the last document change can revert the gesture.
+fn with_field_gesture(app: &mut App, resp: &egui::Response, label: &str, basis: FieldBasis, apply: impl FnOnce(&mut App)) {
+    let viewport = resp.ctx.viewport_id();
+    let widget = (resp.id, crate::interface::prefix_scrubbed(&resp.ctx, resp.id));
     let doc_key = |app: &App| (app.s.state, app.s.revision, app.s.scene);
     let escaped = crate::interface::escaped(resp);
     let owned = app.s.in_gesture().then_some(app.live_gesture).flatten().filter(|g| {
@@ -659,12 +668,10 @@ fn with_field_gesture(app: &mut App, ui: &egui::Ui, resp: &egui::Response, label
             return;
         }
         let same_frame = g.state.and_then(|(_, _, _, f)| f) == Some(app.s.frame);
-        let gesture_frame = if same_frame {
+        if same_frame && basis == FieldBasis::Start {
             app.s.revert_gesture();
-            Some(app.s.frame)
-        } else {
-            None
-        };
+        }
+        let gesture_frame = same_frame.then_some(app.s.frame);
         apply(app);
         let (s, r, sc) = doc_key(app);
         app.live_gesture = app.s.in_gesture().then_some(crate::app::LiveGesture {
@@ -673,6 +680,9 @@ fn with_field_gesture(app: &mut App, ui: &egui::Ui, resp: &egui::Response, label
             state: Some((s, r, sc, gesture_frame)),
         });
     } else {
+        if escaped && basis == FieldBasis::Current {
+            return;
+        }
         if app.s.in_gesture() {
             app.s.end_gesture();
         }
@@ -1134,7 +1144,8 @@ fn layer_effects(app: &mut App, ui: &mut egui::Ui, layer: &anicraft_engine::doc:
                 }
                 let r = crate::interface::radio(ui, Radio::new(EffectOf::Frame).label(names[1]).enabled(has_key));
                 boxes[1] = r.rect;
-                let r = r.on_hover_text(tr!("The effects apply over the keyframe at the playhead, inside the layer's own; a classic or shape tween carries them to the next keyframe's")).on_disabled_hover_text(tr!("This frame is empty on the layer: a keyframe's effects need a keyframe"));
+                let r = r.on_hover_text(tr!("The effects apply over the keyframe at the playhead, inside the layer's own; a classic or shape tween carries them to the next keyframe's"));
+                crate::interface::disabled_radio_reason(&r, tr!("This frame is empty on the layer: a keyframe's effects need a keyframe"));
                 if r.clicked() {
                     clicked = Some(EffectOf::Frame);
                 }
@@ -1540,17 +1551,19 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             row(ui, tr!("Position"), |ui| {
                 let a = ui.add(crate::interface::Number::new(&mut bx).prefix("X ").speed(1.0).max_decimals(1).name(tr!("Position X")));
                 let c = ui.add(crate::interface::Number::new(&mut by).prefix("Y ").speed(1.0).max_decimals(1).name(tr!("Position Y")));
-                if (a.changed() || c.changed()) && !b.is_empty() {
-                    live_move(app, tr_noop!("Move"), "element.translate", json!({"dx": bx - ox, "dy": by - oy}));
-                }
+                transform_fields(app, &[&a, &c], tr_noop!("Move"), |app| {
+                    if !b.is_empty() {
+                        move_selection(app, "element.translate", json!({"dx": bx - ox, "dy": by - oy}));
+                    }
+                });
             });
         } else {
             row(ui, tr!("Position"), |ui| {
                 let a = ui.add(crate::interface::Number::new(&mut x).prefix("X ").speed(1.0).max_decimals(1).name(tr!("Position X")));
                 let b = ui.add(crate::interface::Number::new(&mut y).prefix("Y ").speed(1.0).max_decimals(1).name(tr!("Position Y")));
-                if a.changed() || b.changed() {
-                    live_move(app, tr_noop!("Move"), "element.set_transform", json!({"x": x, "y": y}));
-                }
+                transform_fields(app, &[&a, &b], tr_noop!("Move"), |app| {
+                    move_selection(app, "element.set_transform", json!({"x": x, "y": y}));
+                });
             });
         }
         // Size (#294): the selection's box in stage pixels, as Animate's W and H. A change
@@ -1562,11 +1575,11 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             row(ui, tr!("Size"), |ui| {
                 let a = ui.add(crate::interface::Number::new(&mut w).prefix("W ").speed(1.0).range(SIZE_RANGE).max_decimals(1).name(tr!("Width")));
                 let c = ui.add(crate::interface::Number::new(&mut h).prefix("H ").speed(1.0).range(SIZE_RANGE).max_decimals(1).name(tr!("Height")));
-                if (a.changed() || c.changed())
-                    && let Some(m) = resize_affine([sb.min.x, sb.min.y, sb.max.x, sb.max.y], w, h)
-                {
-                    live_move(app, tr_noop!("Resize"), "modify.transform", json!({"a": m[0], "b": m[1], "c": m[2], "d": m[3], "e": m[4], "f": m[5]}));
-                }
+                transform_fields(app, &[&a, &c], tr_noop!("Resize"), |app| {
+                    if let Some(m) = resize_affine([sb.min.x, sb.min.y, sb.max.x, sb.max.y], w, h) {
+                        move_selection(app, "modify.transform", json!({"a": m[0], "b": m[1], "c": m[2], "d": m[3], "e": m[4], "f": m[5]}));
+                    }
+                });
             });
         }
         row(ui, tr!("Scale"), |ui| {
@@ -1603,12 +1616,12 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                 app.scale_lock = !locked;
             }
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("scale_lock_geometry"), (a.rect, b.rect, lock.rect)));
-            if a.changed() || b.changed() {
+            transform_fields(app, &[&a, &b], tr_noop!("Scale"), |app| {
                 if locked {
                     (sx, sy) = linked_scale((sx0, sy0), (sx, sy), a.changed());
                 }
-                live_move(app, tr_noop!("Scale"), "element.set_transform", json!({"sx": sx / 100.0, "sy": sy / 100.0}));
-            }
+                move_selection(app, "element.set_transform", json!({"sx": sx / 100.0, "sy": sy / 100.0}));
+            });
             // Two fields and the lock fill the row: "mixed" as one faint mark (its hover says it
             // in words), so the values stay beside their label instead of wrapping under it.
             if m.scale {
@@ -1618,9 +1631,10 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             }
         });
         row(ui, tr!("Rotation"), |ui| {
-            if ui.add(crate::interface::Number::new(&mut rot).suffix("°").speed(0.5).range(-360.0..=360.0).max_decimals(1).name(tr!("Rotation"))).changed() {
-                live_move(app, tr_noop!("Rotate"), "element.set_transform", json!({"rotation": rot}));
-            }
+            let r = ui.add(crate::interface::Number::new(&mut rot).suffix("°").speed(0.5).range(-360.0..=360.0).max_decimals(1).name(tr!("Rotation")));
+            transform_fields(app, &[&r], tr_noop!("Rotate"), |app| {
+                move_selection(app, "element.set_transform", json!({"rotation": rot}));
+            });
             mixed(ui, m.rotation);
         });
         // The transformation point (ADR 0111): one symbol instance keeps its own, and the
@@ -3157,9 +3171,9 @@ fn camera_props(app: &mut App, ui: &mut egui::Ui) {
     row(ui, tr!("Position"), |ui| {
         let a = ui.add(crate::interface::Number::new(&mut x).prefix("x ").suffix(" px").speed(1.0).max_decimals(1).name(tr!("Camera X")));
         let b = ui.add(crate::interface::Number::new(&mut y).prefix("y ").suffix(" px").speed(1.0).max_decimals(1).name(tr!("Camera Y")));
-        if a.changed() || b.changed() {
-            live(app, tr_noop!("Move Camera"), "camera.set", json!({"x": x, "y": y}));
-        }
+        transform_fields(app, &[&a, &b], tr_noop!("Move Camera"), |app| {
+            app.run("camera.set", json!({"x": x, "y": y}));
+        });
     });
     let mut zoom = cam.zoom * 100.0;
     let (lo, hi) = (anicraft_engine::doc::camera::MIN_ZOOM * 100.0, anicraft_engine::doc::camera::MAX_ZOOM * 100.0);
@@ -3171,9 +3185,10 @@ fn camera_props(app: &mut App, ui: &mut egui::Ui) {
     });
     let mut rot = cam.rotation.to_degrees();
     row(ui, tr!("Rotation"), |ui| {
-        if ui.add(crate::interface::Number::new(&mut rot).suffix("°").speed(0.5).max_decimals(1).name(tr!("Camera rotation"))).changed() {
-            live(app, tr_noop!("Rotate Camera"), "camera.set", json!({"rotation": rot}));
-        }
+        let r = ui.add(crate::interface::Number::new(&mut rot).suffix("°").speed(0.5).max_decimals(1).name(tr!("Camera rotation")));
+        transform_fields(app, &[&r], tr_noop!("Rotate Camera"), |app| {
+            app.run("camera.set", json!({"rotation": rot}));
+        });
     });
     // Brightness, Tint or Advanced over the whole view, as on an instance (ADR 0082).
     colour_effect_rows(app, ui, &cam.color, crate::mixed::ColorMixed::default(), EffectOf::Camera);
@@ -3239,8 +3254,8 @@ fn warp_props(app: &mut App, ui: &mut egui::Ui, target: Option<anicraft_engine::
     ui.caption(text(Type::Caption, tr!("Drag pins with the Asset Warp tool to bend the artwork; a pin moved at another frame keys it, and pins tween.")));
 }
 
-fn apply_rotation_limits(app: &mut App, ui: &egui::Ui, resp: &egui::Response, id: anicraft_engine::doc::BoneId, min: f32, max: f32) {
-    with_field_gesture(app, ui, resp, tr_noop!("Joint Limits"), |app| {
+fn apply_rotation_limits(app: &mut App, resp: &egui::Response, id: anicraft_engine::doc::BoneId, min: f32, max: f32) {
+    with_field_gesture(app, resp, tr_noop!("Joint Limits"), FieldBasis::Start, |app| {
         let start = app
             .s
             .timeline()
@@ -3253,8 +3268,8 @@ fn apply_rotation_limits(app: &mut App, ui: &egui::Ui, resp: &egui::Response, id
     });
 }
 
-fn apply_translation_limits(app: &mut App, ui: &egui::Ui, resp: &egui::Response, id: anicraft_engine::doc::BoneId, axis: &str, min: f32, max: f32) {
-    with_field_gesture(app, ui, resp, tr_noop!("Joint Translation"), |app| {
+fn apply_translation_limits(app: &mut App, resp: &egui::Response, id: anicraft_engine::doc::BoneId, axis: &str, min: f32, max: f32) {
+    with_field_gesture(app, resp, tr_noop!("Joint Translation"), FieldBasis::Start, |app| {
         let start = app
             .s
             .timeline()
@@ -3277,7 +3292,7 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
             .add(crate::interface::Number::new(&mut angle).suffix("°").speed(0.5).max_decimals(1).name(tr!("Bone angle")))
             .on_hover_text(tr!("The joint's turn from where the bone was drawn, measured from the bone it hangs from"));
         if r.changed() || crate::interface::escaped(&r) {
-            with_field_gesture(app, ui, &r, tr_noop!("Pose Bone"), |app| {
+            with_field_gesture(app, &r, tr_noop!("Pose Bone"), FieldBasis::Start, |app| {
                 let start = app.s.timeline().layers.iter().find_map(|l| {
                     let b = l.armature.as_ref()?.bone(id)?;
                     let p = anicraft_engine::doc::armature::pose_at(l, app.s.frame).unwrap_or_default();
@@ -3306,11 +3321,11 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
             let a = ui.add(crate::interface::Number::new(&mut min).prefix("min ").suffix("°").speed(0.5).range(-360.0..=max).max_decimals(0).name(tr!("Joint minimum angle")));
             let b = ui.add(crate::interface::Number::new(&mut max).prefix("max ").suffix("°").speed(0.5).range(min..=360.0).max_decimals(0).name(tr!("Joint maximum angle")));
             if a.changed() || crate::interface::escaped(&a) {
-                apply_rotation_limits(app, ui, &a, id, min, orig_max);
+                apply_rotation_limits(app, &a, id, min, orig_max);
             }
             if b.changed() || crate::interface::escaped(&b) {
                 let cur_min = if a.changed() { min } else { orig_min };
-                apply_rotation_limits(app, ui, &b, id, cur_min, max);
+                apply_rotation_limits(app, &b, id, cur_min, max);
             }
         });
     }
@@ -3340,7 +3355,7 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
                     .add(crate::interface::Number::new(&mut v).suffix(" px").speed(0.5).range(l.min..=l.max).max_decimals(1).name(if axis == "x" { tr!("Joint slide X") } else { tr!("Joint slide Y") }))
                     .on_hover_text(tr!("How far the joint has slid at the playhead, from where it was drawn"));
                 if r.changed() || crate::interface::escaped(&r) {
-                    with_field_gesture(app, ui, &r, tr_noop!("Pose Bone"), |app| {
+                    with_field_gesture(app, &r, tr_noop!("Pose Bone"), FieldBasis::Start, |app| {
                         let start = app.s.timeline().layers.iter().find_map(|l| {
                             let b = l.armature.as_ref()?.bone(id)?;
                             let p = anicraft_engine::doc::armature::pose_at(l, app.s.frame).unwrap_or_default();
@@ -3360,11 +3375,11 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
                     let a = ui.add(crate::interface::Number::new(&mut min).prefix("min ").suffix(" px").speed(0.5).range(-anicraft_engine::doc::armature::MAX_SLIDE..=max).max_decimals(0).name(if axis == "x" { tr!("Joint X translation minimum") } else { tr!("Joint Y translation minimum") }));
                     let b = ui.add(crate::interface::Number::new(&mut max).prefix("max ").suffix(" px").speed(0.5).range(min..=anicraft_engine::doc::armature::MAX_SLIDE).max_decimals(0).name(if axis == "x" { tr!("Joint X translation maximum") } else { tr!("Joint Y translation maximum") }));
                     if a.changed() || crate::interface::escaped(&a) {
-                        apply_translation_limits(app, ui, &a, id, axis, min, orig_max);
+                        apply_translation_limits(app, &a, id, axis, min, orig_max);
                     }
                     if b.changed() || crate::interface::escaped(&b) {
                         let cur_min = if a.changed() { min } else { orig_min };
-                        apply_translation_limits(app, ui, &b, id, axis, cur_min, max);
+                        apply_translation_limits(app, &b, id, axis, cur_min, max);
                     }
                 });
             }
@@ -5016,7 +5031,8 @@ mod tests {
         app.run("draw.rect", json!({"x": 300, "y": 300, "w": 100, "h": 100, "fill": "#ff00ff", "stroke": "#000000", "object": false}));
         assert_eq!((fills(&app, "0000ff"), fills(&app, "ff00ff")), (1, 1));
         // The pink square, selected as drawn, moved onto the blue one through Position.
-        live_move(&mut app, tr_noop!("Move"), "element.translate", json!({"dx": -300, "dy": -300}));
+        app.s.begin_gesture(tr_noop!("Move"));
+        move_selection(&mut app, "element.translate", json!({"dx": -300, "dy": -300}));
         app.s.end_gesture();
         app.run("edit.deselect", json!({}));
         assert_eq!((fills(&app, "0000ff"), fills(&app, "ff00ff")), (0, 1), "the pink square replaced the blue one");
@@ -6020,6 +6036,50 @@ mod tests {
         })
         .join()
         .expect("floating viewport test panicked");
+    }
+
+    #[test]
+    fn escape_during_camera_scrubs_removes_the_tween_key_and_undo_step() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, Session::default(), Some("unused.png".into()));
+        app.s.execute("timeline.insert_frame", &json!({"count": 19})).unwrap();
+        app.s.execute("camera.add", &json!({})).unwrap();
+        let id = app.s.timeline().camera_layer().unwrap().id.0;
+        app.s.execute("timeline.insert_keyframe", &json!({"layer": id, "frame": 10})).unwrap();
+        app.s.execute("camera.set", &json!({"frame": 10, "zoom": 300})).unwrap();
+        app.s.execute("timeline.create_tween", &json!({"layer": id, "frame": 0})).unwrap();
+        app.s.set_frame(5);
+        let before = app.s.doc.clone();
+        let undo = app.s.history().undo_len();
+        let draw = |app: &mut App, events| {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 900.0))), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| camera_props(app, ui));
+            app.finish_live_gesture(&ctx);
+            out.platform_output.accesskit_update.unwrap().nodes
+        };
+        let press = |pos, pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE };
+        for name in ["Camera rotation", "Camera X", "Camera Y"] {
+            draw(&mut app, vec![]);
+            let nodes = draw(&mut app, vec![]);
+            let b = nodes.iter().find(|(_, n)| n.label() == Some(name)).and_then(|(_, n)| n.bounds()).expect(name);
+            let at = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            let end = at + vec2(60.0, 0.0);
+            draw(&mut app, vec![Event::PointerMoved(at), press(at, true)]);
+            draw(&mut app, vec![Event::PointerMoved(at + vec2(30.0, 0.0))]);
+            draw(&mut app, vec![Event::PointerMoved(end)]);
+            assert!(app.s.timeline().camera_layer().unwrap().keyframes.iter().any(|k| k.start == 5), "{name} inserted a key");
+            let escape = |pressed| Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+            draw(&mut app, vec![escape(true), escape(false)]);
+            draw(&mut app, vec![press(end, false)]);
+            draw(&mut app, vec![]);
+            assert_eq!(app.s.doc, before, "{name} restored the drawing and its original keys");
+            assert_eq!(app.s.frame, 5);
+            assert_eq!(app.s.history().undo_len(), undo);
+            assert!(!app.s.in_gesture());
+        }
     }
 
     /// At a frame inside a pose tween, dragging Angle, Slide X, or Slide Y inserts a keyframe

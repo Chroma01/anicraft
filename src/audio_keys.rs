@@ -661,13 +661,14 @@ fn key_settings(ui: &mut egui::Ui, d: &mut Dialog, stereo: bool, symbol_frames: 
     form_row(ui, FORM_LABEL_DIALOG, tr!("Write"), |ui| {
         let previous = d.motion;
         RadioGroup::new(tr!("Write"), Bind::bound(&mut d.motion)).show(ui, |ui, _| {
-            // Production's radios one under another: a 28 pt row and the 6 pt item spacing (Craft's Stack gap).
+            // Use a 28 pt row and a 6 pt gap between options.
             Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
                 let first = crate::interface::radio(ui, Radio::new(false).label(tr!("Keyframes"))).on_hover_text(tr!("A keyframe on the layer wherever the value changes, as if you had set each by hand"));
                 if first.clicked() {
                     crate::interface::focus(&first);
                 }
-                let curve = crate::interface::radio(ui, Radio::new(true).label(tr!("Motion tween curve")).enabled(p != KeyProperty::FirstFrame)).on_hover_text(tr!("The property's curve in the motion tween on the span (one is made for a lone object): the span stays whole, and the Motion Editor shows the curve")).on_disabled_hover_text(tr!("A symbol's first frame is set with keyframes"));
+                let curve = crate::interface::radio(ui, Radio::new(true).label(tr!("Motion tween curve")).enabled(p != KeyProperty::FirstFrame)).on_hover_text(tr!("The property's curve in the motion tween on the span (one is made for a lone object): the span stays whole, and the Motion Editor shows the curve"));
+                crate::interface::disabled_radio_reason(&curve, tr!("A symbol's first frame is set with keyframes"));
                 if curve.clicked() {
                     crate::interface::focus(&curve);
                 }
@@ -951,9 +952,8 @@ mod tests {
         assert_eq!(params(&d), json!({"sound_layer": 1, "sound_frame": 0, "layer": 2, "threshold": 0.99f32, "hold": 1, "mouths": {"rest": 0, "open": 1, "wide": 2, "round": 3, "closed": 4}}));
     }
 
-    /// A first frame is a graphic symbol's: for any other object (the square) the property list still offers First
-    /// frame, disabled, with the reason (production: a disabled row with the reason on hover; the Craft select: an entry
-    /// with a disabled reason, its tooltip and accessible description). Pressing it changes nothing.
+    /// Only graphic symbols have a First frame property. Other objects show it disabled.
+    /// The tooltip and accessible description give the reason.
     #[test]
     fn first_frame_is_offered_disabled_with_its_reason_for_an_object_that_is_not_a_graphic_symbol() {
         use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
