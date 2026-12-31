@@ -269,7 +269,8 @@ fn own_window(app: &mut App, ctx: &egui::Context, f: &Float, layout: &Layout, ac
                         (m.command || m.ctrl || m.alt)
                             && !id.starts_with("view.")
                             && !id.starts_with("tool.")
-                            && !(read_only_text && crate::interface::is_caret_key(*k))
+                            && !(read_only_text
+                                && (crate::interface::is_caret_key(*k) || matches!(*id, "edit.copy" | "edit.select_all")))
                     })
                     .filter_map(|(m, k, id)| i.consume_key(*m, *k).then_some(*id))
                     .collect()

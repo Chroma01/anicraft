@@ -11,7 +11,7 @@ use egui::{Context, Id};
 use crate::theme::Tokens;
 
 pub fn install(ctx: &Context) {
-    ctx.add_plugin(HostNavigation);
+    ctx.add_plugin(HostNavigation::default());
     let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::window::system::NoWindows)).app_id("anicraft");
     match craft::ui::install(ctx, spec) {
         Ok(()) => ctx.add_plugin(EditorKeys),
@@ -235,7 +235,13 @@ pub(crate) fn accesskit_clicked(ctx: &Context, id: Id) -> bool {
 
 /// egui owns the focus order in its popups and modal layers. Record the traversal
 /// before Craft handles input, then apply it after its focus pass.
-struct HostNavigation;
+#[derive(Default)]
+struct HostNavigation {
+    /// Physical keys currently held per viewport, tracked before Craft consumes
+    /// events (such as Space on a menu item) so desktop auto-repeats arriving with
+    /// `repeat: false` are recognized accurately even when egui never sees the press.
+    keys_down: std::collections::HashMap<egui::ViewportId, std::collections::HashSet<egui::Key>>,
+}
 
 impl egui::plugin::Plugin for HostNavigation {
     fn debug_name(&self) -> &'static str {
@@ -260,6 +266,23 @@ impl egui::plugin::Plugin for HostNavigation {
                 _ => true,
             });
         }
+        let down = self.keys_down.entry(raw.viewport_id).or_default();
+        let repeated: Vec<bool> = raw
+            .events
+            .iter()
+            .map(|event| match event {
+                Event::WindowFocused(false) => {
+                    down.clear();
+                    false
+                }
+                Event::Key { key, pressed: true, repeat, .. } => *repeat || !down.insert(*key),
+                Event::Key { key, pressed: false, .. } => {
+                    down.remove(key);
+                    false
+                }
+                _ => false,
+            })
+            .collect();
         let popup = egui::Popup::is_any_open(ctx);
         if let Some(top) = craft::ui::runtime::overlay::top(ctx) {
             // Craft's overlay (e.g. a field's edit context menu or a Craft menu/select) owns
@@ -271,21 +294,24 @@ impl egui::plugin::Plugin for HostNavigation {
             if popup && !ctx.text_edit_focused() {
                 let space_activates = craft::ui::runtime::focus::focused_rec(ctx).is_some_and(|rec| !rec.stop.host && rec.stop.keys.activate.space());
                 let mut close_overlay = false;
+                let mut idx = 0usize;
                 raw.events.retain_mut(|event| {
-                    let Event::Key { key, physical_key, pressed: true, repeat, modifiers } = event else {
+                    let is_repeat = repeated[idx];
+                    idx += 1;
+                    let Event::Key { key, physical_key, pressed: true, modifiers, .. } = event else {
                         return true;
                     };
                     if modifiers.any() {
                         return true;
                     }
                     if *key == Key::Escape {
-                        if !*repeat {
+                        if !is_repeat {
                             close_overlay = true;
                         }
                         return false;
                     }
                     if *key == Key::Enter {
-                        if *repeat {
+                        if is_repeat {
                             return false;
                         }
                         if space_activates {
@@ -305,26 +331,38 @@ impl egui::plugin::Plugin for HostNavigation {
             return;
         }
         // Inside an open egui popup, Craft leaves plain Enter to egui (`record.foreign`), where
-        // egui's `key_pressed` would otherwise fire focused buttons/toggles on key auto-repeat.
+        // egui's `key_pressed` would otherwise fire focused buttons/toggles on key auto-repeat,
+        // and Craft itself sees Space with `repeat: false` on desktop. Drop repeated Enter/Space
+        // presses tracked against physical key state before Craft and egui read them.
+        let mut kept_repeated = repeated;
         if popup && !ctx.text_edit_focused() {
+            let mut next_repeated = Vec::with_capacity(kept_repeated.len());
+            let mut idx = 0usize;
             raw.events.retain(|event| {
-                !matches!(
+                let is_repeat = kept_repeated[idx];
+                idx += 1;
+                let drop_repeat = matches!(
                     event,
-                    Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat: true, modifiers, .. } if !modifiers.any()
-                )
+                    Event::Key { key: Key::Enter | Key::Space, pressed: true, modifiers, .. } if is_repeat && !modifiers.any()
+                );
+                if !drop_repeat {
+                    next_repeated.push(is_repeat);
+                }
+                !drop_repeat
             });
+            kept_repeated = next_repeated;
         }
         // Record AccessKit Click targets and unmodified non-repeat Enter/Space before Craft
         // consumes them, so submenu rows in egui menus can distinguish keyboard/screen-reader
         // opens from hover.
         let mut access_clicks = Vec::new();
         let mut key_activate = false;
-        for event in &raw.events {
+        for (event, is_repeat) in raw.events.iter().zip(kept_repeated.iter().copied()) {
             match event {
                 Event::AccessKitActionRequest(req) if req.action == egui::accesskit::Action::Click => {
                     access_clicks.push(req.target_node);
                 }
-                Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat: false, modifiers, .. } if !modifiers.any() => {
+                Event::Key { key: Key::Enter | Key::Space, pressed: true, modifiers, .. } if !is_repeat && !modifiers.any() => {
                     key_activate = true;
                 }
                 _ => {}
@@ -487,7 +525,7 @@ mod tests {
         for (key, direction) in [(Key::ArrowDown, FocusDirection::Down), (Key::ArrowUp, FocusDirection::Up)] {
             let modified = press(key, Modifiers::SHIFT);
             let mut input = egui::RawInput { events: vec![press(key, Modifiers::NONE), modified.clone()], ..Default::default() };
-            HostNavigation.input_hook(&ctx, &mut input);
+            HostNavigation::default().input_hook(&ctx, &mut input);
             assert_eq!(input.events, vec![modified]);
             let nav = ctx.data_mut(|d| d.remove_temp::<(FocusDirection, Option<Event>)>(Id::unique("anicraft_navigation")));
             assert_eq!(nav, Some((direction, None)));
@@ -510,7 +548,7 @@ mod tests {
             (Key::ArrowLeft, FocusDirection::Left),
         ] {
             let mut input = egui::RawInput { events: vec![press(key, Modifiers::NONE)], ..Default::default() };
-            HostNavigation.input_hook(&ctx, &mut input);
+            HostNavigation::default().input_hook(&ctx, &mut input);
             assert!(input.events.is_empty(), "plain {key:?} is routed for menu navigation");
             let nav = ctx.data_mut(|d| d.remove_temp::<(FocusDirection, Option<Event>)>(Id::unique("anicraft_navigation")));
             assert_eq!(nav, Some((direction, None)));
@@ -531,7 +569,7 @@ mod tests {
         assert!(ctx.text_edit_focused(), "text edit is focused");
         let ev = press(Key::ArrowLeft, Modifiers::NONE);
         let mut input = egui::RawInput { events: vec![ev.clone()], ..Default::default() };
-        HostNavigation.input_hook(&ctx, &mut input);
+        HostNavigation::default().input_hook(&ctx, &mut input);
         assert_eq!(input.events, vec![ev], "focused text edit keeps its arrow keys");
         assert!(ctx.data(|d| d.get_temp::<(FocusDirection, Option<Event>)>(Id::unique("anicraft_navigation"))).is_none());
         ctx.memory_mut(|m| m.surrender_focus(edit_id));

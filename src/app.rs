@@ -201,6 +201,8 @@ pub struct TextEditing {
     pub pending: Option<anicraft_engine::doc::CharStyle>,
     /// Styled text being pasted this frame (copied from this editor).
     pub paste: Option<crate::rich_edit::StyledClip>,
+    /// Pre-gesture snapshot of style state for live Properties number edits, restored on Escape.
+    pub style_snapshot: Option<crate::rich_edit::StyleSnapshot>,
     /// Focus the field on its next frame.
     pub focus: bool,
 }
@@ -4990,13 +4992,13 @@ impl App {
         let (mut frame_step, mut layer_step, mut layer_extend) = (0i64, 0i64, 0i64);
         // Read popup focus before borrowing input mutably.
         let reserved = self.tool_flyout.reserved_shortcuts(ctx);
-        let read_only_text = control && crate::interface::read_only_text_focused(ctx);
+        let read_only_text = crate::interface::read_only_text_focused(ctx);
         ctx.input_mut(|i| {
             for (m, k, id) in &self.shortcuts {
                 if stop_has_focus && !m.any() && matches!(k, Key::Delete | Key::Backspace) {
                     continue;
                 }
-                if read_only_text && crate::interface::is_caret_key(*k) {
+                if read_only_text && (crate::interface::is_caret_key(*k) || matches!(*id, "edit.copy" | "edit.select_all")) {
                     continue;
                 }
                 if crate::tool_flyouts::consume_shortcut(i, *m, *k, &reserved) {
@@ -5012,6 +5014,9 @@ impl App {
             // Space pans (held, `key_down`); its press must not "click" a focused stage.
             if surface_focused {
                 i.consume_key(Modifiers::NONE, Key::Space);
+            }
+            if read_only_text {
+                return;
             }
             // Screen pixels, as in Animate: a press moves less the further you zoom in.
             let step = if i.modifiers.shift { 10.0 } else { 1.0 } / self.view.zoom.max(1e-3);

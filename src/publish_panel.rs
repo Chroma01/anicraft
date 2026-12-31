@@ -709,10 +709,8 @@ fn options(app: &mut App, ui: &mut egui::Ui, f: PublishFormat) {
             scale_row(app, ui, f, sh.scale);
             let (mut cols, mut pad) = (sh.columns, sh.padding);
             form_row(ui, FORM_LABEL_DIALOG, tr!("Columns"), |ui| {
-                let r = ui.add(egui::DragValue::new(&mut cols).range(0..=1000).speed(0.1).custom_formatter(|v, _| if v == 0.0 { tr!("Auto").to_string() } else { format!("{v}") })).named(tr!("Columns"));
-                if r.changed() {
-                    set(app, f, "columns", json!(cols), true);
-                }
+                let r = ui.add(crate::interface::Number::new(&mut cols).range(0..=1000).speed(0.1).floor_text(tr!("Auto")).name(tr!("Columns")));
+                set_field(app, &r, f, "columns", json!(cols));
                 ui.caption(text(Type::Label, tr!("Padding")));
                 let r_pad = ui.add(crate::interface::Number::new(&mut pad).range(0..=256).suffix(" px").speed(0.2).name(tr!("Padding")));
                 set_field(app, &r_pad, f, "padding", json!(pad));

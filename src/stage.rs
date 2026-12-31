@@ -5288,11 +5288,16 @@ pub fn commit_text(app: &mut App) {
     }
 }
 
+/// The widget id of the stage's live text editor.
+pub(crate) fn stage_text_id() -> egui::Id {
+    egui::Id::unique("stage_text_edit_field")
+}
+
 /// The field text is typed in, over the stage at the text's top-left corner, each run shown in
 /// its own colour, size and style (ADR 0085). Esc or a click elsewhere finishes (a click in
 /// Properties' text styles keeps it open); Enter starts a new line.
 fn text_editor(app: &mut App, ui: &mut egui::Ui, stage_origin: Pos2, zoom: f32) {
-    let focused_id = egui::Id::unique("stage_text_edit_field");
+    let focused_id = stage_text_id();
     let had_focus = ui.ctx().memory(|m| m.has_focus(focused_id));
     crate::rich_edit::watch_clipboard(app, ui.ctx(), had_focus);
     let paper = crate::theme::stage_text_colour(anicraft_engine::doc::Rgba { a: 1.0, ..app.s.doc.stage.background });
@@ -5325,14 +5330,18 @@ fn text_editor(app: &mut App, ui: &mut egui::Ui, stage_origin: Pos2, zoom: f32) 
                 te.sel = (range.secondary.index.0 as u32, range.primary.index.0 as u32);
             }
             if te.focus {
-                // Back in the editor (after a style was picked): the selection as it was.
-                if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), r.id) {
-                    let (a, b) = te.sel;
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a as usize), egui::text::CCursor::new(b as usize))));
-                    state.store(ui.ctx(), r.id);
-                }
-                r.request_focus();
                 te.focus = false;
+                if !r.lost_focus() {
+                    // Back in the editor (after a style was picked): the selection as it was.
+                    if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), r.id) {
+                        let (a, b) = te.sel;
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a as usize), egui::text::CCursor::new(b as usize))));
+                        state.store(ui.ctx(), r.id);
+                    }
+                    r.request_focus();
+                } else if !held {
+                    done = true;
+                }
             } else if r.lost_focus() && !held {
                 done = true;
             }
@@ -6699,7 +6708,12 @@ mod pointer_tests {
             out.platform_output.accesskit_update.expect("a11y tree")
         };
         let secondary = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
-        let key = |k: Key| vec![Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        let key = |k: Key| {
+            vec![
+                Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                Event::Key { key: k, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ]
+        };
         let focused_label = |tree: &egui::accesskit::TreeUpdate| {
             tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label().map(str::to_owned))
         };

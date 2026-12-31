@@ -271,3 +271,38 @@ fn tab_commits_a_typed_percentage_once_and_a_nonfinite_draft_cannot_move_the_sta
         assert!((app.view.zoom - expected).abs() < 1e-6, "valid decimal with percent sign or unchanged prior zoom");
     }
 }
+
+#[test]
+fn opening_zoom_context_menu_keeps_draft_without_committing() {
+    let ctx = egui::Context::default();
+    let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some("unused.png".into()));
+    settle(&ctx, &mut app);
+    app.view.fit = false;
+    app.view.zoom = 1.0;
+    settle(&ctx, &mut app);
+
+    let (field, _) = zoom_rects(&ctx);
+    click(&ctx, &mut app, field.center(), Modifiers::NONE);
+    type_text(&ctx, &mut app, "150");
+    assert_eq!(app.view.zoom, 1.0, "typing alone leaves zoom unchanged");
+    assert_eq!(app.zoom_text.as_ref().map(|d| d.text.as_str()), Some("150"));
+
+    // Right-click opens the Craft field edit context menu; the draft stays open and zoom does not commit.
+    let at = field.center();
+    let right = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at)], Modifiers::NONE);
+    frame(&ctx, &mut app, vec![right(true)], Modifiers::NONE);
+    frame(&ctx, &mut app, vec![right(false)], Modifiers::NONE);
+    settle(&ctx, &mut app);
+    assert!(crate::interface::overlay_open(&ctx), "zoom field context menu opened");
+    assert_eq!(app.view.zoom, 1.0, "opening context menu did not commit 150%");
+    assert_eq!(app.zoom_text.as_ref().map(|d| d.text.as_str()), Some("150"), "zoom draft kept while context menu is open");
+
+    // Closing the context menu with Escape leaves the draft intact; Enter then commits 150%.
+    key(&ctx, &mut app, egui::Key::Escape, Modifiers::NONE);
+    assert!(!crate::interface::overlay_open(&ctx), "Escape closed context menu");
+    assert_eq!(app.view.zoom, 1.0);
+    assert_eq!(app.zoom_text.as_ref().map(|d| d.text.as_str()), Some("150"));
+    key(&ctx, &mut app, egui::Key::Enter, Modifiers::NONE);
+    assert!((app.view.zoom - 1.5).abs() < 0.01, "Enter committed 150%, got {}", app.view.zoom);
+}

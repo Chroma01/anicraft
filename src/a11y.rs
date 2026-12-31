@@ -313,7 +313,9 @@ pub fn keyboard(ctx: &egui::Context) -> Keyboard {
     if crate::interface::editing_text(ctx) {
         return Keyboard::Text;
     }
-    if [Region::Stage, Region::Timeline].into_iter().any(|r| anchor_of(ctx, r).is_some_and(|a| a.id == id)) {
+    if crate::interface::read_only_text_focused(ctx)
+        || [Region::Stage, Region::Timeline].into_iter().any(|r| anchor_of(ctx, r).is_some_and(|a| a.id == id))
+    {
         return Keyboard::App;
     }
     Keyboard::Control

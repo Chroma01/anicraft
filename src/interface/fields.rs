@@ -8,6 +8,8 @@ use std::ops::RangeInclusive;
 
 pub const LIVE_EDITS: &str = "anicraft.live_edits";
 
+type NumberParser = std::sync::Arc<dyn Fn(&str) -> Option<f64> + Send + Sync>;
+
 pub struct Number<'a, N> {
     value: &'a mut N,
     range: Option<RangeInclusive<f64>>,
@@ -16,6 +18,9 @@ pub struct Number<'a, N> {
     decimals: Option<usize>,
     least: Option<usize>,
     fixed: bool,
+    explicit_plus: bool,
+    floor_text: Option<String>,
+    parser: Option<NumberParser>,
     speed: f64,
     name: String,
     immediate: bool,
@@ -31,6 +36,9 @@ impl<'a, N: Numeric> Number<'a, N> {
             decimals: None,
             least: None,
             fixed: false,
+            explicit_plus: false,
+            floor_text: None,
+            parser: None,
             speed: if N::INTEGRAL { 0.25 } else { 1.0 },
             name: String::new(),
             immediate: false,
@@ -83,6 +91,21 @@ impl<'a, N: Numeric> Number<'a, N> {
     }
     pub fn suffix(mut self, text: impl Into<String>) -> Self {
         self.suffix = text.into();
+        self
+    }
+    /// Show positive values with a leading `+` (offsets from zero) and parse `+n` as absolute.
+    pub fn explicit_plus(mut self) -> Self {
+        self.explicit_plus = true;
+        self
+    }
+    /// Text shown at the range's lower bound while not being edited (e.g. `"Auto"` for `0`).
+    pub fn floor_text(mut self, text: impl Into<String>) -> Self {
+        self.floor_text = Some(text.into());
+        self
+    }
+    /// Fallback parser for domain spellings such as `"29.97 fps"`.
+    pub fn parser(mut self, parse: impl Fn(&str) -> Option<f64> + Send + Sync + 'static) -> Self {
+        self.parser = Some(std::sync::Arc::new(parse));
         self
     }
 }
@@ -157,15 +180,56 @@ impl<N: Numeric> Widget for Number<'_, N> {
         // individual event. Keep those edits live, including the first motion.
         if self.immediate || ui.stack().iter().any(|node| node.tags().contains(LIVE_EDITS)) {
             use crate::a11y::Named;
-            let mut field = egui::DragValue::new(self.value).speed(self.speed).prefix(self.prefix).suffix(self.suffix);
-            if let Some(range) = self.range {
+            let digits = if N::INTEGRAL { 0 } else { self.decimals.unwrap_or(3) };
+            let least = if self.fixed { digits } else { self.least.unwrap_or_else(|| (-self.speed.log10()).ceil() as usize).min(digits) };
+            let floor = self.range.as_ref().map(|r| (*r.start()).min(*r.end()));
+            let custom_fmt = self.floor_text.is_some() || self.explicit_plus;
+            let mut field = egui::DragValue::new(self.value).speed(self.speed);
+            if !custom_fmt {
+                field = field.prefix(self.prefix.clone()).suffix(self.suffix.clone());
+            }
+            if let Some(range) = self.range.clone() {
                 field = field.range(range).clamp_existing_to_range(false);
             }
             if let Some(d) = self.decimals {
                 field = if self.fixed { field.fixed_decimals(d) } else { field.max_decimals(d) };
             }
-            if let Some(least) = self.least.filter(|_| !self.fixed) {
-                field = field.min_decimals(least);
+            if let Some(l) = self.least.filter(|_| !self.fixed) {
+                field = field.min_decimals(l);
+            }
+            if custom_fmt {
+                let floor_text = self.floor_text.clone();
+                let explicit_plus = self.explicit_plus;
+                let prefix = self.prefix;
+                let suffix = self.suffix;
+                let fixed = self.fixed;
+                field = field.custom_formatter(move |v, _| {
+                    if let (Some(label), Some(lo)) = (&floor_text, floor)
+                        && v <= lo
+                    {
+                        return format!("{prefix}{label}{suffix}");
+                    }
+                    let mut s = if fixed { format!("{v:.digits$}") } else { egui::emath::format_with_decimals_in_range(v, least..=digits) };
+                    if explicit_plus && v > 0.0 && !s.starts_with(['+', '-']) && s.bytes().any(|b| b.is_ascii_digit() && b != b'0') {
+                        s.insert(0, '+');
+                    }
+                    format!("{prefix}{s}{suffix}")
+                });
+            }
+            let floor_match = self.floor_text.zip(floor);
+            if floor_match.is_some() || self.parser.is_some() {
+                let parser = self.parser;
+                field = field.custom_parser(move |s| {
+                    if let Some((ref label, lo)) = floor_match
+                        && s.trim().eq_ignore_ascii_case(label)
+                    {
+                        return Some(lo);
+                    }
+                    if let Some(ref p) = parser {
+                        return p(s);
+                    }
+                    s.trim().parse::<f64>().ok()
+                });
             }
             let response = ui.add(field);
             return if self.name.is_empty() { response } else { response.named(&self.name) };
@@ -173,7 +237,18 @@ impl<N: Numeric> Widget for Number<'_, N> {
         let old = self.value.to_f64();
         let digits = if N::INTEGRAL { 0 } else { self.decimals.unwrap_or(3) };
         let minimum = if self.fixed { digits } else { self.least.unwrap_or_else(|| (-self.speed.log10()).ceil() as usize).min(digits) };
-        let mut number = if self.fixed { format!("{old:.digits$}") } else { egui::emath::format_with_decimals_in_range(old, minimum..=digits) };
+        let floor = self.range.as_ref().map(|r| (*r.start()).min(*r.end()));
+        let mut number = if let (Some(label), Some(lo)) = (&self.floor_text, floor)
+            && old <= lo
+        {
+            label.clone()
+        } else {
+            let mut s = if self.fixed { format!("{old:.digits$}") } else { egui::emath::format_with_decimals_in_range(old, minimum..=digits) };
+            if self.explicit_plus && old > 0.0 && !s.starts_with(['+', '-']) && s.bytes().any(|b| b.is_ascii_digit() && b != b'0') {
+                s.insert(0, '+');
+            }
+            s
+        };
         number.push_str(&self.suffix);
         let width = |s: &str| ui.painter().layout_no_wrap(s.to_owned(), font(Type::Data), T.text).size().x;
         let prefix_width = if self.prefix.is_empty() { 0. } else { width(&self.prefix) };
@@ -333,6 +408,31 @@ impl<N: Numeric> Widget for Number<'_, N> {
         if N::INTEGRAL {
             field = field.whole_only(true);
         }
+        if self.explicit_plus {
+            field = field.explicit_plus();
+        }
+        if let Some(ref label) = self.floor_text {
+            field = field.floor_text(label.clone());
+        }
+        let floor_match = self.floor_text.zip(floor);
+        if self.parser.is_some() || floor_match.is_some() {
+            let mut codec = craft::behavior::NumberCodec::new(craft::behavior::Reader::new(), digits);
+            if self.fixed {
+                codec = codec.fixed();
+            } else if minimum > 0 {
+                codec = codec.at_least(minimum);
+            }
+            let parser = self.parser;
+            codec = codec.or_parse(move |s| {
+                if let Some((ref label, lo)) = floor_match
+                    && s.trim().eq_ignore_ascii_case(label)
+                {
+                    return Some(lo);
+                }
+                parser.as_ref().and_then(|p| p(s))
+            });
+            field = field.codec(codec);
+        }
         if !self.suffix.is_empty() {
             field = field.unit(self.suffix.trim().to_owned());
         }
@@ -390,6 +490,8 @@ impl<N: Numeric> Widget for Number<'_, N> {
         }
         if (edit.submitted && !edit.unparsed) || edit.rejected {
             finish_edit(&r);
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.data_mut(|d| d.insert_temp(r.id.with("submitted"), pass));
         }
         if edit.events.committed().is_some() || prefix_committed {
             let key = egui::Id::unique(("anicraft_number_commit", ui.ctx().viewport_id()));
@@ -507,7 +609,24 @@ impl Widget for Input<'_> {
         } else if response.gained_focus() {
             ui.data_mut(|d| d.remove_temp::<bool>(seen));
         }
-        if edit.submitted || edit.text_lost_focus {
+        let menu_key = response.id.with("edit_menu_pending");
+        let overlay = super::overlay_open(ui.ctx());
+        let focused = craft::ui::runtime::focus::is_focused(ui.ctx(), response.id);
+        let deferred_end = if edit.text_lost_focus && overlay && !edit.submitted {
+            // Focus stays on the closing EditMenu until end_pass restores it to the field
+            // (or drops it after an outside click). Wait one pass before reporting edit_ended.
+            ui.data_mut(|d| d.insert_temp(menu_key, true));
+            false
+        } else if !overlay && ui.data(|d| d.get_temp::<bool>(menu_key)).unwrap_or(false) {
+            ui.data_mut(|d| d.remove_temp::<bool>(menu_key));
+            !focused
+        } else {
+            if focused {
+                ui.data_mut(|d| d.remove_temp::<bool>(menu_key));
+            }
+            false
+        };
+        if edit.submitted || (edit.text_lost_focus && !overlay) || deferred_end {
             let pass = ui.ctx().cumulative_pass_nr();
             let by_escape = ui.data_mut(|d| d.remove_temp::<bool>(seen)).unwrap_or(false) && !edit.submitted;
             ui.data_mut(|d| {
@@ -954,5 +1073,83 @@ mod tests {
         run(&mut stop, vec![press(pt - egui::vec2(80.0, 0.0), false)]);
         run(&mut stop, vec![]);
         assert!(stop.abs() < 1e-4, "releasing at left kept 0 (got {stop})");
+    }
+
+    #[test]
+    fn number_explicit_plus_and_floor_text_format_parse_and_escape() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 120.));
+        let press =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+
+        // 1. explicit_plus formats positive numbers with leading '+' and zero unsigned.
+        for (val, expect) in [(20.0_f32, "+20"), (0.0, "0"), (-15.0, "-15")] {
+            let mut v = val;
+            let mut last = None;
+            for _ in 0..2 {
+                crate::interface::before_input(&ctx, 1.0);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    ui.add(Number::new(&mut v).explicit_plus().range(-255.0..=255.0).max_decimals(0).name("Offset"));
+                });
+                out.textures_delta.clear();
+                last = out.platform_output.accesskit_update;
+            }
+            let node = last.unwrap().nodes.into_iter().map(|(_, n)| n).find(|n| n.label() == Some("Offset")).unwrap();
+            assert_eq!(node.value(), Some(expect), "offset {val} formats as {expect}");
+        }
+
+        // 2. floor_text shows "Auto" at 0, accepts typing "Auto" back to 0, and marks escaped on Escape during drag.
+        let mut cols = 0u32;
+        let run_cols = |cols: &mut u32, events: Vec<egui::Event>| {
+            let mut was_escaped = false;
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let r = ui.add(Number::new(cols).range(0..=1000).speed(0.1).floor_text("Auto").name("Columns"));
+                was_escaped = escaped(&r);
+            });
+            out.textures_delta.clear();
+            (out.platform_output.accesskit_update.unwrap().nodes, was_escaped)
+        };
+        let _ = run_cols(&mut cols, vec![]);
+        let (nodes, _) = run_cols(&mut cols, vec![]);
+        let col_node = nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Columns")).expect("Columns node");
+        assert_eq!(col_node.value(), Some("Auto"), "0 renders as Auto");
+        let b = col_node.bounds().unwrap();
+        let pt = egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+
+        // Drag Columns up and press Escape -> restores 0 and reports escaped.
+        run_cols(&mut cols, vec![egui::Event::PointerMoved(pt)]);
+        run_cols(&mut cols, vec![press(pt, true)]);
+        run_cols(&mut cols, vec![egui::Event::PointerMoved(pt + egui::vec2(20.0, 0.0))]);
+        run_cols(&mut cols, vec![egui::Event::PointerMoved(pt + egui::vec2(60.0, 0.0))]);
+        assert!(cols > 0, "drag moved Columns above 0 (got {cols})");
+        let (_, was_escaped) = run_cols(
+            &mut cols,
+            vec![
+                egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        assert!(was_escaped, "Escape during Columns drag set escaped mark");
+        assert_eq!(cols, 0, "Escape restored Columns to 0");
+        run_cols(&mut cols, vec![press(pt + egui::vec2(60.0, 0.0), false)]);
+
+        // Click, type "4", Enter -> 4; click, type "Auto", Enter -> 0.
+        run_cols(&mut cols, vec![egui::Event::PointerMoved(pt), press(pt, true)]);
+        run_cols(&mut cols, vec![press(pt, false)]);
+        run_cols(&mut cols, vec![egui::Event::Text("4".into())]);
+        run_cols(&mut cols, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        run_cols(&mut cols, vec![]);
+        assert_eq!(cols, 4);
+
+        run_cols(&mut cols, vec![egui::Event::PointerMoved(pt), press(pt, true)]);
+        run_cols(&mut cols, vec![press(pt, false)]);
+        run_cols(&mut cols, vec![egui::Event::Text("Auto".into())]);
+        run_cols(&mut cols, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        run_cols(&mut cols, vec![]);
+        assert_eq!(cols, 0, "typing Auto sets 0");
     }
 }

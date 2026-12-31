@@ -438,6 +438,7 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
                 })
             });
             if let Some(choice) = selection.inner.flatten() {
+                app.zoom_text = None;
                 match choice {
                     None => app.view.fit = true,
                     Some(pct) => app.zoom_about(canvas, canvas.center(), f32::from(pct) / (100.0 * ppp), ppp),
@@ -464,7 +465,7 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
             }
             draft.edited |= field.changed();
             let enter = crate::interface::entered(&field);
-            if crate::interface::edit_ended(&field) || (was_editing && !focused) {
+            if crate::interface::edit_ended(&field) {
                 let typed = draft.text.trim();
                 let typed = typed.strip_suffix('%').unwrap_or(typed).trim();
                 if (draft.edited || enter)
@@ -473,7 +474,7 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
                 {
                     app.zoom_about(canvas, canvas.center(), pct / (100.0 * ppp), ppp);
                 }
-            } else if focused {
+            } else if focused || was_editing {
                 app.zoom_text = Some(draft);
             }
             // Beside the zoom, as in Animate (#251): a toggle, on = the pasteboard is hidden.
@@ -1407,7 +1408,7 @@ pub(crate) fn advanced_colour_channels() -> [(&'static str, &'static str, &'stat
 pub(crate) fn advanced_colour_fields(ui: &mut egui::Ui, multiplier: &mut f32, offset: &mut f32, mul_name: &str, off_name: &str) -> (egui::Response, egui::Response) {
     with_type(ui, Type::Data, |ui| {
         let mul = ui.add(crate::interface::Number::new(multiplier).suffix(" %").speed(0.5).range(-100.0..=100.0).max_decimals(0).name(mul_name));
-        let add = ui.add(egui::DragValue::new(offset).custom_formatter(|v, _| format!("{v:+.0}")).speed(1.0).range(-255.0..=255.0).max_decimals(0)).named(off_name);
+        let add = ui.add(crate::interface::Number::new(offset).explicit_plus().speed(1.0).range(-255.0..=255.0).max_decimals(0).name(off_name));
         (mul, add)
     })
 }
@@ -3096,8 +3097,26 @@ pub struct TextPropEdit {
     pub field: Option<egui::Response>,
 }
 
-fn record_text_number(out: &mut Option<TextPropEdit>, label: &'static str, params: Value, r: egui::Response) {
+/// Live interaction state across the number fields in [`text_style_rows_with`] and
+/// [`text_more_rows_with`], used by stage text editing to keep Escape snapshots alive across a
+/// gesture and return focus to the stage text box when a drag or Enter-submit ends.
+#[derive(Default)]
+pub struct TextNumberState {
+    pub active: Option<egui::Id>,
+    pub finished: bool,
+}
+
+fn record_text_number(out: &mut Option<TextPropEdit>, state: Option<&mut TextNumberState>, label: &'static str, params: Value, r: egui::Response) {
     let escaped = crate::interface::escaped(&r);
+    if let Some(state) = state {
+        let holds_focus = crate::interface::holds_focus(&r);
+        if r.dragged() || holds_focus {
+            state.active = Some(r.id);
+        }
+        if (r.drag_stopped() || crate::interface::entered(&r)) && !holds_focus {
+            state.finished = true;
+        }
+    }
     if escaped || (r.changed() && out.as_ref().and_then(|e| e.field.as_ref()).is_none_or(|prev| !crate::interface::escaped(prev))) {
         *out = Some(TextPropEdit { label, params, field: Some(r) });
     }
@@ -3106,6 +3125,10 @@ fn record_text_number(out: &mut Option<TextPropEdit>, label: &'static str, param
 /// Baseline shift, underline, link, indent and margin rows. Returns the edit made, as params
 /// (one key per change), with an undo label.
 pub fn text_more_rows(ui: &mut egui::Ui, x: &mut TextExtra) -> Option<TextPropEdit> {
+    text_more_rows_with(ui, x, None)
+}
+
+pub fn text_more_rows_with(ui: &mut egui::Ui, x: &mut TextExtra, mut numbers: Option<&mut TextNumberState>) -> Option<TextPropEdit> {
     use anicraft_engine::doc::BaselineShift;
     let mut out: Option<TextPropEdit> = None;
     row_prose(ui, tr!("Position"), |ui| {
@@ -3143,14 +3166,14 @@ pub fn text_more_rows(ui: &mut egui::Ui, x: &mut TextExtra) -> Option<TextPropEd
     });
     row(ui, tr!("Indent"), |ui| {
         let r = ui.add(crate::interface::Number::new(&mut x.indent).suffix(" px").speed(0.5).range(-1000.0..=1000.0).max_decimals(1).name(tr!("First-line indent"))).on_hover_text(tr!("First-line indent"));
-        record_text_number(&mut out, tr_noop!("Indent"), json!({"indent": x.indent}), r);
+        record_text_number(&mut out, numbers.as_deref_mut(), tr_noop!("Indent"), json!({"indent": x.indent}), r);
         mixed_chars(ui, x.layout_mixed);
     });
     row(ui, tr!("Margins"), |ui| {
         let rl = ui.add(crate::interface::Number::new(&mut x.left_margin).prefix(format!("{} ", tr!("Left"))).suffix(" px").speed(0.5).range(0.0..=1000.0).max_decimals(1).name(tr!("Left margin")));
-        record_text_number(&mut out, tr_noop!("Margins"), json!({"left_margin": x.left_margin}), rl);
+        record_text_number(&mut out, numbers.as_deref_mut(), tr_noop!("Margins"), json!({"left_margin": x.left_margin}), rl);
         let rr = ui.add(crate::interface::Number::new(&mut x.right_margin).prefix(format!("{} ", tr!("Right"))).suffix(" px").speed(0.5).range(0.0..=1000.0).max_decimals(1).name(tr!("Right margin")));
-        record_text_number(&mut out, tr_noop!("Margins"), json!({"right_margin": x.right_margin}), rr);
+        record_text_number(&mut out, numbers, tr_noop!("Margins"), json!({"right_margin": x.right_margin}), rr);
     });
     out
 }
@@ -3158,6 +3181,17 @@ pub fn text_more_rows(ui: &mut egui::Ui, x: &mut TextExtra) -> Option<TextPropEd
 /// Font, size, style, colour, alignment and spacing rows for text. Returns the edit made, as
 /// `text.edit` params (one key per change), with an undo label.
 pub fn text_style_rows(app: &mut App, ui: &mut egui::Ui, st: &mut anicraft_engine::cmds_text::TextStyle, width: Option<&mut Option<f32>>, mx: Option<&TextMixed>) -> Option<TextPropEdit> {
+    text_style_rows_with(app, ui, st, width, mx, None)
+}
+
+pub fn text_style_rows_with(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    st: &mut anicraft_engine::cmds_text::TextStyle,
+    width: Option<&mut Option<f32>>,
+    mx: Option<&TextMixed>,
+    mut numbers: Option<&mut TextNumberState>,
+) -> Option<TextPropEdit> {
     use anicraft_engine::doc::TextAlign;
     let mx = mx.copied().unwrap_or_default();
     let families = app.font_families.get_or_insert_with(|| anicraft_engine::text::Fonts::get().families().to_vec()).clone();
@@ -3181,7 +3215,7 @@ pub fn text_style_rows(app: &mut App, ui: &mut egui::Ui, st: &mut anicraft_engin
     });
     row(ui, tr!("Size"), |ui| {
         let r = ui.add(crate::interface::Number::new(&mut st.size).suffix(" px").speed(0.25).range(1.0..=2000.0).max_decimals(1).name(tr!("Font size")));
-        record_text_number(&mut out, tr_noop!("Font size"), json!({"size": st.size}), r);
+        record_text_number(&mut out, numbers.as_deref_mut(), tr_noop!("Font size"), json!({"size": st.size}), r);
         let mut c = rgb(st.color);
         if crate::colour::button(ui, &mut c).named(tr!("Text colour")).on_hover_text(tr!("Text colour")).changed() {
             st.color = Rgba::hex(u32::from(c[0]) << 16 | u32::from(c[1]) << 8 | u32::from(c[2]));
@@ -3211,9 +3245,9 @@ pub fn text_style_rows(app: &mut App, ui: &mut egui::Ui, st: &mut anicraft_engin
     });
     row(ui, tr!("Spacing"), |ui| {
         let rl = ui.add(crate::interface::Number::new(&mut st.letter_spacing).prefix(format!("{} ", tr!("Letters"))).suffix(" px").speed(0.1).range(-1000.0..=1000.0).max_decimals(1).name(tr!("Letter spacing")));
-        record_text_number(&mut out, tr_noop!("Letter spacing"), json!({"letter_spacing": st.letter_spacing}), rl);
+        record_text_number(&mut out, numbers.as_deref_mut(), tr_noop!("Letter spacing"), json!({"letter_spacing": st.letter_spacing}), rl);
         let rn = ui.add(crate::interface::Number::new(&mut st.line_spacing).prefix(format!("{} ", tr!("Lines"))).suffix(" px").speed(0.1).range(-1000.0..=1000.0).max_decimals(1).name(tr!("Line spacing")));
-        record_text_number(&mut out, tr_noop!("Line spacing"), json!({"line_spacing": st.line_spacing}), rn);
+        record_text_number(&mut out, numbers.as_deref_mut(), tr_noop!("Line spacing"), json!({"line_spacing": st.line_spacing}), rn);
         mixed_chars(ui, mx.letter_spacing || mx.line_spacing);
     });
     if let Some(width) = width {
@@ -3225,7 +3259,7 @@ pub fn text_style_rows(app: &mut App, ui: &mut egui::Ui, st: &mut anicraft_engin
             }
             if let Some(w) = width.as_mut() {
                 let r = ui.add(crate::interface::Number::new(w).suffix(" px").speed(1.0).range(1.0..=100_000.0).max_decimals(0).name(tr!("Text width")));
-                record_text_number(&mut out, tr_noop!("Text width"), json!({"width": *w}), r);
+                record_text_number(&mut out, numbers, tr_noop!("Text width"), json!({"width": *w}), r);
             }
         });
     }
@@ -6307,6 +6341,7 @@ mod tests {
         let undo = app.s.history().undo_len();
         for (name, dx) in [
             ("Red multiplier", -60.0),
+            ("Red offset", 60.0),
             ("Transformation point X", 60.0),
             ("Drop Shadow blur X", 60.0),
             ("Drop Shadow strength", 60.0),

@@ -557,14 +557,13 @@ impl Widget for Action {
     }
 }
 
-/// Consume one unmodified activation key press (e.g. Enter or Space) in an egui popup.
-/// Key auto-repeats (`repeat: true`) are already stripped from raw input by `HostNavigation`.
+/// Consume one unmodified non-repeat activation key press (e.g. Enter or Space) in an egui popup.
 fn take_activate(ui: &Ui, keys: &[egui::Key]) -> bool {
     ui.input_mut(|input| {
         let pos = input.events.iter().position(|event| {
             matches!(
                 event,
-                egui::Event::Key { key, pressed: true, modifiers, .. }
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
                     if !modifiers.any() && keys.contains(key)
             )
         });
@@ -3030,44 +3029,61 @@ mod tests {
             out.textures_delta.clear();
             (ids, clicks, leaked_enter)
         };
-        let key_tap = |key| {
-            vec![
-                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
-                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
-            ]
-        };
-        let key_repeat = |key| vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE }];
+        let key_down = |key| vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        let key_up = |key| vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }];
 
         let _ = run(vec![]);
         let ((horiz_id, choice_id, row_id), _, _) = run(vec![]);
         assert!(egui::Popup::is_id_open(&ctx, popup_id));
 
-        // Focused horizontal Action inside an open egui popup: ignores repeat Enter, activates on non-repeat Enter.
+        // Desktop platforms send every press with `repeat: false` and egui sets `repeat: true`
+        // when the key is already down. Sending two presses with no release between them must
+        // activate only once for horizontal Actions, horizontal choices, and vertical menu rows.
         ctx.memory_mut(|m| m.request_focus(horiz_id));
         let _ = run(vec![]);
-        let (_, (c, _, _), _) = run(key_repeat(egui::Key::Enter));
-        assert!(!c, "repeat Enter must not activate horizontal Action in popup");
-        let (_, (c, _, _), leaked_enter) = run(key_tap(egui::Key::Enter));
-        assert!(c, "non-repeat Enter activates focused horizontal Action in popup");
+        let (_, (c, _, _), leaked_enter) = run(key_down(egui::Key::Enter));
+        assert!(c, "first Enter press activates focused horizontal Action in popup");
         assert!(!leaked_enter, "horizontal Action consumed Enter");
+        let (_, (c, _, _), leaked_enter) = run(key_down(egui::Key::Enter));
+        assert!(!c, "held Enter repeat (second press with no release) must not activate horizontal Action");
+        assert!(!leaked_enter, "held Enter repeat did not leak to enclosing dialog");
+        let _ = run(key_up(egui::Key::Enter));
 
-        // Focused horizontal choice (ToggleButton) inside an open egui popup activates on non-repeat Enter.
         ctx.memory_mut(|m| m.request_focus(choice_id));
         let _ = run(vec![]);
-        let (_, (_, c, _), _) = run(key_repeat(egui::Key::Enter));
-        assert!(!c, "repeat Enter must not activate horizontal choice in popup");
-        let (_, (_, c, _), leaked_enter) = run(key_tap(egui::Key::Enter));
-        assert!(c, "non-repeat Enter activates focused horizontal choice in popup");
+        let (_, (_, c, _), leaked_enter) = run(key_down(egui::Key::Enter));
+        assert!(c, "first Enter press activates focused horizontal choice in popup");
         assert!(!leaked_enter, "horizontal choice consumed Enter");
+        let (_, (_, c, _), leaked_enter) = run(key_down(egui::Key::Enter));
+        assert!(!c, "held Enter repeat must not activate horizontal choice");
+        assert!(!leaked_enter, "held Enter repeat did not leak");
+        let _ = run(key_up(egui::Key::Enter));
 
-        // Focused vertical menu row ignores repeat Enter/Space, activates on non-repeat Enter and consumes it.
         ctx.memory_mut(|m| m.request_focus(row_id));
         let _ = run(vec![]);
-        let (_, (_, _, c1), _) = run(key_repeat(egui::Key::Enter));
-        let (_, (_, _, c2), _) = run(key_repeat(egui::Key::Space));
-        assert!(!c1 && !c2, "repeat Enter/Space must not activate menu row");
-        let (_, (_, _, c), leaked_enter) = run(key_tap(egui::Key::Enter));
-        assert!(c, "non-repeat Enter activates focused menu row");
+        let (_, (_, _, c), leaked_enter) = run(key_down(egui::Key::Enter));
+        assert!(c, "first Enter press activates focused menu row");
         assert!(!leaked_enter, "menu row consumed Enter so enclosing dialog is not submitted");
+        let (_, (_, _, c), leaked_enter) = run(key_down(egui::Key::Enter));
+        assert!(!c, "held Enter repeat must not activate menu row");
+        assert!(!leaked_enter, "held Enter repeat did not leak");
+        let _ = run(key_up(egui::Key::Enter));
+        let (_, (_, _, c), _) = run(key_down(egui::Key::Space));
+        assert!(c, "first Space press activates focused menu row");
+        let (_, (_, _, c), _) = run(key_down(egui::Key::Space));
+        assert!(!c, "held Space repeat must not activate menu row");
+        let _ = run(key_up(egui::Key::Space));
+
+        // Direct check on `take_activate` without HostNavigation: egui sets `repeat: true` on a
+        // second press with no release, and `take_activate` ignores it.
+        let plain = egui::Context::default();
+        let mut fired = Vec::new();
+        for ev in [key_down(egui::Key::Enter), key_down(egui::Key::Enter), key_up(egui::Key::Enter), key_down(egui::Key::Enter)] {
+            let mut out = plain.run_ui(egui::RawInput { screen_rect: Some(screen), events: ev, ..Default::default() }, |ui| {
+                fired.push(take_activate(ui, &[egui::Key::Enter]));
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(fired, vec![true, false, false, true], "take_activate ignores egui-marked key repeats");
     }
 }

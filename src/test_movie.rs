@@ -285,13 +285,13 @@ pub fn close(app: &mut App) {
     }
 }
 
-/// The Output panel (ADR 0075): what the running Test Movie writes (`trace`, frame-script logs
-/// and anything that couldn't run), or the last run's, with Clear.
 fn copy_output(ctx: &egui::Context, lines: &[(u64, String)]) {
     let text = lines.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n");
     ctx.copy_text(text);
 }
 
+/// The Output panel (ADR 0075): what the running Test Movie writes (`trace`, frame-script logs
+/// and anything that couldn't run), or the last run's, with Copy and Clear.
 pub fn output_panel(app: &mut App, ui: &mut egui::Ui) {
     let key = app.keymap.primary("control.test_movie").map(crate::platform::shortcut_label).unwrap_or_default();
     let lines = match app.test_movie.as_mut() {
@@ -860,6 +860,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some("unused.png".into()));
+        app.run("draw.object_drawing", json!({"on": true}));
         let before_draw = app.s.doc.clone();
         app.run("draw.rect", json!({"x": 40, "y": 40, "w": 80, "h": 60, "fill": "#3366cc", "stroke": null}));
         let undo_after_draw = app.s.history().undo_len();
@@ -891,7 +892,7 @@ mod tests {
         draw(&mut app, vec![]);
         assert!(ctx.text_edit_focused(), "clicked Output line holds read-only text focus");
         assert!(!crate::interface::editing_text(&ctx), "read-only selectable text is not an editable field");
-        assert_ne!(crate::a11y::keyboard(&ctx), crate::a11y::Keyboard::Text);
+        assert_eq!(crate::a11y::keyboard(&ctx), crate::a11y::Keyboard::App);
 
         // Ctrl/Cmd+A and Copy stay with the focused Output line, and caret/selection keys work.
         draw(&mut app, vec![key_ev(Key::A, Modifiers::COMMAND, true), key_ev(Key::A, Modifiers::COMMAND, false)]);
@@ -909,6 +910,43 @@ mod tests {
         });
         assert_eq!(partial.as_deref(), Some("t"), "caret/selection keys extend selection on the Output line");
         assert_eq!(app.s.selection_bounds().min, pos_before, "caret arrows did not nudge stage artwork");
+
+        // Enter starts playback while the Output line holds read-only text focus.
+        assert!(!app.playing);
+        draw(&mut app, vec![key_ev(Key::Enter, Modifiers::NONE, true), key_ev(Key::Enter, Modifiers::NONE, false)]);
+        assert!(app.playing, "Enter starts playback while Output line is focused");
+        draw(&mut app, vec![key_ev(Key::Enter, Modifiers::NONE, true), key_ev(Key::Enter, Modifiers::NONE, false)]);
+        assert!(!app.playing, "second Enter stops playback");
+
+        // With a Subselection anchor point selected, arrows stay in the Output line (no point nudge)
+        // and Delete removes only the selected anchor point rather than deleting the whole shape.
+        let rect_id = app.s.selected_elements()[0].1.id;
+        let anchor_count = |app: &App| {
+            app.s.selected_elements().into_iter().find_map(|(_, e)| match &e.kind {
+                anicraft_engine::doc::ElementKind::Shape(sh) => {
+                    Some(sh.path.cmds.iter().filter(|c| !matches!(c, anicraft_engine::geom::PathCmd::Close)).count())
+                }
+                _ => None,
+            })
+        };
+        let anchor_pos = |app: &App| {
+            app.s.selected_elements().into_iter().find_map(|(_, e)| match &e.kind {
+                anicraft_engine::doc::ElementKind::Shape(sh) => sh.path.point(1, anicraft_engine::geom::edit::ANCHOR),
+                _ => None,
+            })
+        };
+        let anchors_before = anchor_count(&app).expect("shape anchors");
+        let pt_before = anchor_pos(&app).expect("anchor 1 position");
+        app.tool = crate::app::Tool::Subselect;
+        app.points = vec![(rect_id, 1, anicraft_engine::geom::edit::ANCHOR)];
+        draw(&mut app, vec![key_ev(Key::ArrowRight, Modifiers::NONE, true), key_ev(Key::ArrowRight, Modifiers::NONE, false)]);
+        assert_eq!(anchor_pos(&app), Some(pt_before), "arrow key in Output line did not nudge the selected anchor point");
+        draw(&mut app, vec![key_ev(Key::Delete, Modifiers::NONE, true), key_ev(Key::Delete, Modifiers::NONE, false)]);
+        assert_eq!(app.s.selected_elements().len(), 1, "Delete removed the anchor point, not the whole shape");
+        assert!(anchor_count(&app).expect("remaining anchors") < anchors_before, "anchor point was deleted");
+        app.run("edit.undo", json!({}));
+        app.points.clear();
+        app.tool = crate::app::Tool::Select;
 
         // A tool key sent with paired Event::Text (as desktop platforms send it) still switches tools.
         assert_eq!(app.tool, crate::app::Tool::Select);

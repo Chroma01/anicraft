@@ -1105,6 +1105,7 @@ pub fn consume_keys(app: &mut App, ctx: &egui::Context) {
             }
         }
     }
+    let caret_arrows = crate::interface::read_only_text_focused(ctx);
     if app.tool == Tool::Subselect && !app.points.is_empty() {
         if take(Key::Delete) || take(Key::Backspace) {
             delete_points(app);
@@ -1112,7 +1113,7 @@ pub fn consume_keys(app: &mut App, ctx: &egui::Context) {
         if take(Key::Escape) {
             app.points.clear();
         }
-        if let Some(d) = arrow_nudge(ctx, app.view.zoom) {
+        if !caret_arrows && let Some(d) = arrow_nudge(ctx, app.view.zoom) {
             move_points_step(app, d);
         }
     }
@@ -1123,7 +1124,7 @@ pub fn consume_keys(app: &mut App, ctx: &egui::Context) {
         if take(Key::Escape) {
             app.raw_anchors.clear();
         }
-        if let Some(d) = arrow_nudge(ctx, app.view.zoom) {
+        if !caret_arrows && let Some(d) = arrow_nudge(ctx, app.view.zoom) {
             raw_nudge(app, d);
         }
     }

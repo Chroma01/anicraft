@@ -1111,7 +1111,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             app.tl_color_open = None;
             egui::Popup::open_id(ui.ctx(), menu_id);
         }
-        let shown = egui::Popup::menu(&chip_r).id(menu_id).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| color_menu(app, ui, layer.id, layer.color));
+        let shown = egui::Popup::menu(&chip_r)
+            .id(menu_id)
+            .close_behavior(crate::interface::popup_close_behavior(ui.ctx(), egui::PopupCloseBehavior::CloseOnClickOutside))
+            .show(|ui| color_menu(app, ui, layer.id, layer.color));
         if let Some(r) = shown {
             ui.ctx().accesskit_node_builder(r.response.id, |node| {
                 node.set_role(egui::accesskit::Role::Menu);
@@ -2266,14 +2269,6 @@ pub fn button_states(app: &App) -> Option<[&'static str; 4]> {
 }
 
 /// The timeline header, left to right: transport, readouts, frame and tween buttons.
-/// The frame rate as the header shows it: whole rates without decimals ("24 fps"), others
-/// with as many as they need ("29.97 fps", "12.5 fps").
-fn fps_label(fps: f32) -> String {
-    let s = format!("{fps:.2}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    format!("{s} fps")
-}
-
 /// Side padding of the header's frame and frame-rate fields (points).
 const FIELD_PAD: f32 = 3.0;
 
@@ -2320,14 +2315,24 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
     let field = with_type(ui, Type::Data, |ui| {
         ui.spacing_mut().button_padding.x = FIELD_PAD;
         ui.spacing_mut().interact_size.x = 0.0;
-        ui.add(egui::DragValue::new(&mut rate).custom_formatter(|v, _| fps_label(v as f32)).custom_parser(parse_fps).speed(0.1).range(1.0..=120.0))
+        ui.add(
+            crate::interface::Number::new(&mut rate)
+                .suffix(" fps")
+                .max_decimals(2)
+                .least_decimals(0)
+                .parser(parse_fps)
+                .speed(0.1)
+                .range(1.0..=120.0)
+                .name(tr!("Frame rate")),
+        )
     })
-        .named(tr!("Frame rate"))
-        .on_hover_text(tr!("Frame rate: click to type frames per second, or drag"));
+    .on_hover_text(tr!("Frame rate: click to type frames per second, or drag"));
     ui.spacing_mut().item_spacing.x = gap;
-    if field.changed() && rate != fps {
-        crate::panels::live(app, tr_noop!("Frame rate"), "doc.set_stage", json!({"fps": rate}));
-    }
+    crate::panels::transform_fields(app, &[&field], tr_noop!("Frame rate"), |app| {
+        if rate != fps {
+            app.run("doc.set_stage", json!({"fps": rate}));
+        }
+    });
     ui.caption(text(Type::Data, format!("{:>6.2} s", f as f32 / fps.max(1.0))).color(T.text_dim)).on_hover_text(tr!("Time at the playhead"));
     ui.rule();
     // Through `invoke`, so the buttons act on the frame selection like the keys do. Icons (the
@@ -2664,11 +2669,35 @@ mod tests {
 
     #[test]
     fn frame_rates_read_without_needless_decimals() {
-        assert_eq!(fps_label(24.0), "24 fps");
-        assert_eq!(fps_label(30.0), "30 fps");
-        assert_eq!(fps_label(29.97), "29.97 fps");
-        assert_eq!(fps_label(12.5), "12.5 fps");
-        assert_eq!(fps_label(120.0), "120 fps");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 60.0));
+        for (fps, expect) in [(24.0_f32, "24 fps"), (30.0, "30 fps"), (29.97, "29.97 fps"), (12.5, "12.5 fps"), (120.0, "120 fps")] {
+            let mut rate = fps;
+            let mut last = None;
+            for _ in 0..2 {
+                crate::interface::before_input(&ctx, 1.0);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    ui.add(
+                        crate::interface::Number::new(&mut rate)
+                            .suffix(" fps")
+                            .max_decimals(2)
+                            .least_decimals(0)
+                            .parser(parse_fps)
+                            .speed(0.1)
+                            .range(1.0..=120.0)
+                            .name(tr!("Frame rate")),
+                    );
+                });
+                out.textures_delta.clear();
+                last = out.platform_output.accesskit_update;
+            }
+            let tree = last.expect("accesskit tree");
+            let node = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Frame rate")).expect("Frame rate node");
+            assert_eq!(node.value(), Some(expect), "fps {fps} formats without needless decimals");
+        }
     }
 
     #[test]
@@ -3617,5 +3646,82 @@ mod tests {
         let create_choice_x = caption_x(&create, &create_texts, "Classic tween");
         let create_remove_x = caption_x(&create, &create_texts, "Remove tween");
         assert!((create_remove_x - create_choice_x).abs() < 0.5, "Remove tween ({create_remove_x}) should align with Classic tween ({create_choice_x})");
+    }
+
+    #[test]
+    fn layer_colour_popup_stays_open_when_clicking_hex_context_menu() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::new(anicraft_engine::doc::sample::demo()), Some("unused.png".into()));
+        let layer = app.s.layer;
+        let menu_id = egui::Id::unique(("layer_colour", layer.0));
+        settle(&ctx, &mut app);
+        app.tl_color_open = Some(layer);
+        settle(&ctx, &mut app);
+        assert!(egui::Popup::is_id_open(&ctx, menu_id), "layer colour popup opened");
+
+        let find_center = |app: &mut App, label: &str| {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 940.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            let b = out
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .find(|(_, n)| !n.is_hidden() && n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing {label:?}"));
+            pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+        let hex_pt = find_center(&mut app, "Layer colour as hex");
+        click(&ctx, &mut app, hex_pt, Modifiers::NONE);
+        // Right-click the hex field to open Craft's EditMenu overlay.
+        frame(&ctx, &mut app, vec![Event::PointerMoved(hex_pt), Event::PointerButton { pos: hex_pt, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }], Modifiers::NONE);
+        frame(&ctx, &mut app, vec![Event::PointerButton { pos: hex_pt, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }], Modifiers::NONE);
+        settle(&ctx, &mut app);
+        assert!(crate::interface::overlay_open(&ctx), "hex EditMenu overlay opened");
+        assert!(egui::Popup::is_id_open(&ctx, menu_id), "layer colour popup stayed open");
+
+        // Clicking an item in the EditMenu keeps the layer colour popup open.
+        let select_all_pt = find_center(&mut app, "Select All");
+        click(&ctx, &mut app, select_all_pt, Modifiers::NONE);
+        assert!(!crate::interface::overlay_open(&ctx), "clicking Select All closed EditMenu");
+        assert!(egui::Popup::is_id_open(&ctx, menu_id), "clicking hex menu item kept layer colour popup open");
+    }
+
+    #[test]
+    fn escape_during_timeline_frame_rate_drag_reverts_fps_and_undo_step() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::new(anicraft_engine::doc::sample::demo()), Some("unused.png".into()));
+        settle(&ctx, &mut app);
+        let before_fps = app.s.doc.stage.fps;
+        let undo_before = app.s.history().undo_len();
+        let at = control_at(&ctx, &mut app, "Frame rate");
+        let end = at + vec2(80.0, 0.0);
+        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at), press(at, true)], Modifiers::NONE);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at + vec2(40.0, 0.0))], Modifiers::NONE);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(end)], Modifiers::NONE);
+        assert_ne!(app.s.doc.stage.fps, before_fps, "dragging Frame rate updated fps live");
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                Event::Key { key: Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ],
+            Modifiers::NONE,
+        );
+        frame(&ctx, &mut app, vec![press(end, false)], Modifiers::NONE);
+        settle(&ctx, &mut app);
+        assert_eq!(app.s.doc.stage.fps, before_fps, "Escape reverted Frame rate");
+        assert_eq!(app.s.history().undo_len(), undo_before, "Escape left no undo step");
+        assert!(!app.s.in_gesture());
     }
 }
