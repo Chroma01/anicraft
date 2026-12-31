@@ -196,9 +196,14 @@ pub(crate) fn take_picked(ctx: &egui::Context, popup: Id) -> Option<[u8; 3]> {
 }
 
 /// How a picker popup closes: on a click outside it, except a click on the stage, which picks
-/// a colour first (the picker closes itself once it has it).
+/// a colour first (the picker closes itself once it has it), or while a Craft overlay such as a
+/// field's edit context menu sits above it.
 pub(crate) fn close_behavior(ctx: &egui::Context) -> egui::PopupCloseBehavior {
-    if dropper(ctx).over_stage.is_some_and(|frame| fresh(ctx, frame)) { egui::PopupCloseBehavior::IgnoreClicks } else { egui::PopupCloseBehavior::CloseOnClickOutside }
+    if crate::interface::overlay_open(ctx) || dropper(ctx).over_stage.is_some_and(|frame| fresh(ctx, frame)) {
+        egui::PopupCloseBehavior::IgnoreClicks
+    } else {
+        egui::PopupCloseBehavior::CloseOnClickOutside
+    }
 }
 
 /// A new popup opening adds its first change as a new recent colour.
@@ -259,11 +264,15 @@ pub fn popup_for(ui: &egui::Ui, anchor: &Response, popup: Id, c: &mut [u8; 4], a
     if anchor.clicked() {
         new_session(ui.ctx());
     }
+    let was_open = egui::Popup::is_id_open(ui.ctx(), popup);
     let mut changed = false;
     let shown = egui::Popup::menu(anchor).id(popup).close_behavior(close_behavior(ui.ctx())).show(|ui| {
         name_popup(ui, tr!("Colour picker"));
         changed = picker(ui, popup, c, alpha, none, true);
     });
+    if was_open && !egui::Popup::is_id_open(ui.ctx(), popup) {
+        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    }
     match shown {
         Some(_) => {}
         // A tap that reached the stage and closed the popup in one frame still picks.
@@ -495,7 +504,7 @@ fn hex_field(ui: &mut egui::Ui, popup: Id, c: &[u8; 4], shown: [u8; 4], alpha: b
         crate::interface::preceding_stop(&r, grid);
     }
     let mut out = None;
-    if craft::ui::runtime::focus::is_focused(ui.ctx(), r.id) || crate::interface::edit_ended(&r) {
+    if craft::ui::runtime::focus::is_focused(ui.ctx(), r.id) || crate::interface::edit_ended(&r) || crate::interface::overlay_open(ui.ctx()) {
         if r.changed()
             && let Some(p) = parse_hex(&s, alpha)
             && p != *c
@@ -1603,5 +1612,102 @@ mod tests {
         let after_tree = run(&mut colour, vec![]);
         assert!(colour[3] > before, "ArrowRight increased alpha from {before} to {}", colour[3]);
         assert_eq!(after_tree.focus, *slider_id, "focus stayed on the Alpha slider");
+    }
+
+    /// Right-clicking the Hex field inside the Colour Picker popup opens Craft's shared EditMenu:
+    /// the typed draft survives, close_behavior upgrades to IgnoreClicks while the menu is open,
+    /// ArrowDown + Enter activates a menu command without closing the colour picker, and Escape
+    /// closes only EditMenu first (leaving the colour picker open) before a second Escape closes
+    /// the colour picker.
+    #[test]
+    fn hex_field_edit_menu_in_colour_picker_handles_arrows_enter_escape_and_protruding_clicks() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let mut colour = [0x11u8, 0x22, 0x33, 255];
+        let run = |colour: &mut [u8; 4], events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let _ = button_alpha(ui, colour).named("Colour");
+            });
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.expect("a11y tree")
+        };
+        let press_btn = |pos, button, pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let key_press = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let key_release = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // Open the colour picker popup.
+        let tree = run(&mut colour, vec![]);
+        let btn = centre_of(&tree, "Colour");
+        let _ = run(&mut colour, vec![egui::Event::PointerMoved(btn), press_btn(btn, egui::PointerButton::Primary, true)]);
+        let _ = run(&mut colour, vec![press_btn(btn, egui::PointerButton::Primary, false)]);
+        let tree = run(&mut colour, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx), "colour picker popup opened");
+
+        // Focus the Hex field and type an uncommitted draft.
+        let hex_pos = centre_of(&tree, "Hex colour");
+        let _ = run(&mut colour, vec![egui::Event::PointerMoved(hex_pos), press_btn(hex_pos, egui::PointerButton::Primary, true)]);
+        let _ = run(&mut colour, vec![press_btn(hex_pos, egui::PointerButton::Primary, false)]);
+        let _ = run(&mut colour, vec![egui::Event::Text("ab".into())]);
+        let _ = run(&mut colour, vec![]);
+
+        // Right-click the Hex field to open Craft's shared field context menu.
+        let _ = run(&mut colour, vec![egui::Event::PointerMoved(hex_pos), press_btn(hex_pos, egui::PointerButton::Secondary, true)]);
+        let _ = run(&mut colour, vec![press_btn(hex_pos, egui::PointerButton::Secondary, false)]);
+        let menu_tree = run(&mut colour, vec![]);
+        assert!(crate::interface::overlay_open(&ctx), "Craft field EditMenu opened");
+        assert!(egui::Popup::is_any_open(&ctx), "colour picker stayed open when EditMenu opened");
+        assert_eq!(close_behavior(&ctx), egui::PopupCloseBehavior::IgnoreClicks, "popup ignores outside clicks while EditMenu is open");
+        let hex_val = menu_tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Hex colour"))
+            .and_then(|(_, n)| n.value())
+            .unwrap_or("");
+        assert!(hex_val.contains("ab"), "opening EditMenu preserved the typed draft (got {hex_val:?})");
+
+        // Pressing Escape closes only EditMenu, keeping the colour picker popup open.
+        let _ = run(&mut colour, vec![key_press(Key::Escape), key_release(Key::Escape)]);
+        let _ = run(&mut colour, vec![]);
+        assert!(!crate::interface::overlay_open(&ctx), "first Escape closed Craft EditMenu");
+        assert!(egui::Popup::is_any_open(&ctx), "first Escape left the colour picker popup open");
+
+        // Re-open EditMenu and use ArrowDown + Enter to run a menu item (without closing the picker).
+        let _ = run(&mut colour, vec![egui::Event::PointerMoved(hex_pos), press_btn(hex_pos, egui::PointerButton::Secondary, true)]);
+        let _ = run(&mut colour, vec![press_btn(hex_pos, egui::PointerButton::Secondary, false)]);
+        let _ = run(&mut colour, vec![]);
+        assert!(crate::interface::overlay_open(&ctx), "Craft EditMenu re-opened");
+        let _ = run(&mut colour, vec![key_press(Key::ArrowDown), key_release(Key::ArrowDown)]);
+        let _ = run(&mut colour, vec![]);
+        assert!(crate::interface::overlay_open(&ctx), "ArrowDown kept EditMenu open");
+        let _ = run(&mut colour, vec![key_press(Key::Enter), key_release(Key::Enter)]);
+        let _ = run(&mut colour, vec![]);
+        assert!(!crate::interface::overlay_open(&ctx), "Enter activated the focused EditMenu item and closed EditMenu");
+        assert!(egui::Popup::is_any_open(&ctx), "activating an EditMenu item kept the colour picker popup open");
+
+        // A bare Escape now closes the colour picker popup itself.
+        let _ = run(&mut colour, vec![key_press(Key::Escape), key_release(Key::Escape)]);
+        let _ = run(&mut colour, vec![]);
+        assert!(!egui::Popup::is_any_open(&ctx), "second Escape closed the colour picker popup");
     }
 }

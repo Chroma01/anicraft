@@ -232,7 +232,7 @@ impl Draft {
     }
 
     fn wheel_interval(&mut self, ctx: &Context, dialog: egui::Id, limit: i32) -> bool {
-        let popup = egui::Popup::is_any_open(ctx);
+        let popup = crate::interface::any_popup_open(ctx);
         let hovered = !popup
             && egui::AreaState::load(ctx, dialog)
                 .is_some_and(|area| ctx.rect_contains_pointer(egui::LayerId::new(egui::Order::Foreground, dialog), area.rect()));
@@ -413,7 +413,7 @@ pub(crate) fn escape(app: &mut App, ctx: &Context) {
         || app.tl_drag != crate::timeline::TlDrag::None
         || app.text_edit.is_some()
         || app.path_pick.is_some()
-        || egui::Popup::is_any_open(ctx)
+        || crate::interface::any_popup_open(ctx)
         || app.tool_flyout.dismissed_here(ctx)
         || crate::array_panel::current_or_previous_text(ctx).is_some_and(|id| !in_dialog_window || draft.interval_field != Some(id))
     {

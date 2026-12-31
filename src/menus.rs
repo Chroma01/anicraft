@@ -301,7 +301,7 @@ impl MenuKeys {
     /// Escape on a title reached by Tab releases its focus before the active
     /// tool or dialog sees the key. An open menu keeps its own Escape handling.
     pub fn release_title(&self, ctx: &egui::Context) {
-        if !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        if !crate::interface::any_popup_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && let At::Top(i) = self.at(ctx)
         {
             ctx.memory_mut(|m| m.surrender_focus(self.tops[i]));

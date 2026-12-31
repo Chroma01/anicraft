@@ -349,7 +349,9 @@ fn grid(app: &mut App, ui: &mut egui::Ui) {
             ui.caption(text(Type::Caption, tip_target));
         });
         // A click in the name field starts an edit. Menu actions close explicitly below.
-        egui::Popup::context_menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        egui::Popup::context_menu(&resp)
+            .close_behavior(crate::interface::popup_close_behavior(ui.ctx(), egui::PopupCloseBehavior::CloseOnClickOutside))
+            .show(|ui| {
             app.swatch_sel = Some(i);
             if ui.action(tr!("Apply to Fill")).clicked() {
                 app.run("swatch.apply", json!({"index": i, "target": "fill"}));

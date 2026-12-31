@@ -323,14 +323,19 @@ fn fuzzy(query: &str, text: &str) -> Option<i32> {
 fn palette(app: &mut App, ctx: &egui::Context) {
     let km = &app.keymap;
     let Some(p) = &mut app.palette else { return };
-    let (up, down, enter, esc) = ctx.input_mut(|i| {
-        (
-            i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
-            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
-            i.consume_key(egui::Modifiers::NONE, Key::Enter),
-            i.consume_key(egui::Modifiers::NONE, Key::Escape),
-        )
-    });
+    let overlay = crate::interface::overlay_open(ctx);
+    let (up, down, enter, esc) = if overlay {
+        (false, false, false, false)
+    } else {
+        ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, Key::Escape),
+            )
+        })
+    };
     let mut run: Option<Entry> = None;
     let mut close = esc;
     egui::Area::new(egui::Id::unique("palette")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, [0.0, 70.0]).show(ctx, |ui| {
@@ -345,11 +350,11 @@ fn palette(app: &mut App, ctx: &egui::Context) {
                     .hint_text(tr!("Type a command, tool or setting…"))
                     .heading(height)
                     .name(tr!("Command palette"))
-                    .focus_once(!focused),
+                    .focus_once(!focused && !overlay),
             );
             p.field_id = Some(r.id);
             p.focused = crate::interface::holds_focus(&r);
-            if !p.focused || ctx.input(|i| i.pointer.any_pressed()) {
+            if (!p.focused && !overlay) || ctx.input(|i| i.pointer.any_pressed()) {
                 ctx.request_repaint();
             }
             // A paste and Return may arrive in the same pass. Choose from
@@ -389,13 +394,14 @@ fn palette(app: &mut App, ctx: &egui::Context) {
             p.help = matches.get(selected).and_then(|(_, e, _)| e.help());
             // A key press carrying text stays with the field. The palette is
             // its default action: take the remaining submit after the edit.
-            let submitted = craft::ui::runtime::focus::is_focused(ctx, r.id)
+            let submitted = !overlay
+                && craft::ui::runtime::focus::is_focused(ctx, r.id)
                 && ctx.input(|input| !input.modifiers.any())
                 && craft::ui::runtime::keys::take_submit(ctx);
             // A Return whose packet carries the next typing reached the field as
             // typing, so neither egui nor the field's submit has it.
-            let typed_return = std::mem::take(&mut p.typed_return) && craft::ui::runtime::focus::is_focused(ctx, r.id);
-            if !esc && (enter || submitted || typed_return) {
+            let typed_return = !overlay && std::mem::take(&mut p.typed_return) && craft::ui::runtime::focus::is_focused(ctx, r.id);
+            if !overlay && !esc && (enter || submitted || typed_return) {
                 run = matches.get(selected).map(|(_, e, _)| e.clone());
             }
             ui.add_space(6.0);
@@ -446,7 +452,11 @@ fn font_picker(ui: &mut egui::Ui, id: &str, name: &str, current: &FontChoice, fa
         FontChoice::Bundled => tr!("Default ({font})", font = bundled),
         FontChoice::System(name) => name.clone(),
     };
-    crate::interface::Picker::new(id).width(260.0).selected_text(text(Type::Body, shown)).show_ui(ui, |ui| {
+    crate::interface::Picker::new(id)
+        .width(260.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .selected_text(text(Type::Body, shown))
+        .show_ui(ui, |ui| {
         if ui.choice(*current == FontChoice::Bundled, text(Type::Body, tr!("Default (bundled: {font})", font = bundled))).clicked() {
             picked = Some(FontChoice::Bundled);
         }
@@ -930,7 +940,7 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
         Some(ThemeAct::Export) => app.export_theme(ctx),
         None => {}
     }
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+    if !crate::interface::any_popup_open(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         open = false;
     }
     app.show_prefs = open;
@@ -999,7 +1009,7 @@ fn licenses(app: &mut App, ctx: &egui::Context) {
             });
         });
     a11y::name_title_bar(&shown, title);
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+    if !crate::interface::any_popup_open(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         open = false;
     }
     app.show_licenses = open;
@@ -1360,7 +1370,7 @@ fn shortcut_sheet(app: &mut App, ctx: &egui::Context) {
         }
         app.set_prefs(ctx, p);
     }
-    if app.key_capture.is_none() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+    if app.key_capture.is_none() && !crate::interface::any_popup_open(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         open = false;
     }
     if !open {
@@ -1370,4 +1380,68 @@ fn shortcut_sheet(app: &mut App, ctx: &egui::Context) {
     }
     ctx.data_mut(|d| d.insert_temp(state_id, st));
     app.show_shortcuts = open;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clicking or right-clicking the Filter fonts field inside Preferences' font picker keeps
+    /// the picker open, and Escape closes EditMenu before closing the picker.
+    #[test]
+    fn font_picker_keeps_popup_open_when_clicking_or_right_clicking_filter_input() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let families = vec!["Alpha Sans".to_string(), "Beta Mono".to_string()];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 600.0));
+        let run = |events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let _ = font_picker(ui, "test_font_picker", "Interface font", &FontChoice::Bundled, Some(&families), "Inter");
+            });
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let center_of = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str| {
+            let b = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing {label:?}"));
+            egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+        let press = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+
+        let nodes = run(vec![]);
+        let picker_pt = center_of(&nodes, "Interface font");
+        run(vec![egui::Event::PointerMoved(picker_pt), press(picker_pt, egui::PointerButton::Primary, true)]);
+        run(vec![press(picker_pt, egui::PointerButton::Primary, false)]);
+        let nodes = run(vec![]);
+        assert!(egui::Popup::is_any_open(&ctx), "font picker opened");
+
+        // Clicking Filter fonts keeps the picker open and accepts typing.
+        let filter_pt = center_of(&nodes, "Filter fonts");
+        run(vec![egui::Event::PointerMoved(filter_pt), press(filter_pt, egui::PointerButton::Primary, true)]);
+        run(vec![press(filter_pt, egui::PointerButton::Primary, false)]);
+        run(vec![egui::Event::Text("Beta".into())]);
+        let nodes = run(vec![]);
+        assert!(egui::Popup::is_any_open(&ctx), "clicking Filter fonts kept the font picker open");
+        assert!(nodes.iter().any(|(_, n)| n.label() == Some("Beta Mono")), "filtered list shows Beta Mono");
+
+        // Right-clicking Filter fonts opens Craft EditMenu and Escape closes only EditMenu.
+        run(vec![egui::Event::PointerMoved(filter_pt), press(filter_pt, egui::PointerButton::Secondary, true)]);
+        run(vec![press(filter_pt, egui::PointerButton::Secondary, false)]);
+        run(vec![]);
+        assert!(crate::interface::overlay_open(&ctx), "EditMenu opened on Filter fonts");
+        assert!(egui::Popup::is_any_open(&ctx), "font picker stayed open when EditMenu opened");
+        run(vec![
+            egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Key { key: Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        run(vec![]);
+        assert!(!crate::interface::overlay_open(&ctx), "Escape closed EditMenu");
+        assert!(egui::Popup::is_any_open(&ctx), "Escape on EditMenu kept the font picker open");
+    }
 }

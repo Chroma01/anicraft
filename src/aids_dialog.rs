@@ -118,7 +118,7 @@ fn buttons(ui: &mut egui::Ui) -> (bool, bool) {
         if ui.action(tr!("OK")).clicked() {
             ok = true;
         }
-        if ui.action(tr!("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+        if ui.action(tr!("Cancel")).clicked() || (!crate::interface::any_popup_open(ui.ctx()) && ui.input(|i| i.key_pressed(Key::Escape))) {
             cancel = true;
         }
     });

@@ -395,14 +395,25 @@ fn binding_rows(app: &mut App, ui: &mut egui::Ui, b: &Binding) {
             .response
             .set_name(tr!("Column"));
     });
+    let mut number_field: Option<egui::Response> = None;
+    let mut track = |resp: egui::Response| -> bool {
+        let escaped = crate::interface::escaped(&resp);
+        let changed = resp.changed();
+        if (escaped || changed) && (escaped || number_field.as_ref().is_none_or(|prev| !crate::interface::escaped(prev))) {
+            number_field = Some(resp);
+        }
+        changed
+    };
     form_row(ui, FORM_LABEL_DOCK, tr!("Frames"), |ui| {
         with_type(ui, Type::Data, |ui| {
             let mut first = next.start + 1;
-            if ui.add(crate::interface::Number::new(&mut first).range(1..=MAX_SPAN + 1).speed(0.2)).on_hover_text(tr!("The first frame of the span the table is played over")).named(tr!("First frame of the span")).changed() {
+            let r_first = ui.add(crate::interface::Number::new(&mut first).range(1..=MAX_SPAN + 1).speed(0.2)).on_hover_text(tr!("The first frame of the span the table is played over")).named(tr!("First frame of the span"));
+            if track(r_first) {
                 next.start = first.saturating_sub(1);
             }
             ui.caption(text(Type::Caption, tr!("for")));
-            ui.add(crate::interface::Number::new(&mut next.frames).range(1..=MAX_SPAN).speed(0.2).suffix(" f")).on_hover_text(tr!("How many frames the span has. Before it the instance shows the first frame's value, after it the last's")).named(tr!("Frames in the span"));
+            let r_frames = ui.add(crate::interface::Number::new(&mut next.frames).range(1..=MAX_SPAN).speed(0.2).suffix(" f")).on_hover_text(tr!("How many frames the span has. Before it the instance shows the first frame's value, after it the last's")).named(tr!("Frames in the span"));
+            track(r_frames);
         });
     });
     // The keys the span runs between: the table's first and last unless set.
@@ -415,11 +426,13 @@ fn binding_rows(app: &mut App, ui: &mut egui::Ui, b: &Binding) {
             let shift = if keyed { 0.0 } else { 1.0 };
             let (mut from, mut to) = (next.from.unwrap_or(lo) + shift, next.to.unwrap_or(hi) + shift);
             let speed = if keyed { ((hi - lo).abs() / 200.0).max(0.01) } else { 0.1 };
-            if ui.add(crate::interface::Number::new(&mut from).range(-MAX_VALUE..=MAX_VALUE).speed(speed).max_decimals(3)).on_hover_text(tr!("What the span's first frame shows")).named(tr!("First key of the span")).changed() {
+            let r_from = ui.add(crate::interface::Number::new(&mut from).range(-MAX_VALUE..=MAX_VALUE).speed(speed).max_decimals(3)).on_hover_text(tr!("What the span's first frame shows")).named(tr!("First key of the span"));
+            if track(r_from) {
                 next.from = Some(from - shift);
             }
             ui.caption(text(Type::Caption, tr!("to")));
-            if ui.add(crate::interface::Number::new(&mut to).range(-MAX_VALUE..=MAX_VALUE).speed(speed).max_decimals(3)).on_hover_text(tr!("What the span's last frame shows. Before the first plays the table backwards")).named(tr!("Last key of the span")).changed() {
+            let r_to = ui.add(crate::interface::Number::new(&mut to).range(-MAX_VALUE..=MAX_VALUE).speed(speed).max_decimals(3)).on_hover_text(tr!("What the span's last frame shows. Before the first plays the table backwards")).named(tr!("Last key of the span"));
+            if track(r_to) {
                 next.to = Some(to - shift);
             }
             if (next.from.is_some() || next.to.is_some()) && ui.compact_action(tr!("All")).on_hover_text(tr!("The whole table, however long it gets")).clicked() {
@@ -429,8 +442,10 @@ fn binding_rows(app: &mut App, ui: &mut egui::Ui, b: &Binding) {
     });
     form_row(ui, FORM_LABEL_DOCK, tr!("Value"), |ui| {
         with_type(ui, Type::Data, |ui| {
-            ui.add(crate::interface::Number::new(&mut next.scale).range(-MAX_VALUE..=MAX_VALUE).speed(0.01).max_decimals(4).prefix("× ")).on_hover_text(tr!("The column's number times this")).named(tr!("Scale of the value"));
-            ui.add(crate::interface::Number::new(&mut next.offset).range(-MAX_VALUE..=MAX_VALUE).speed(0.5).max_decimals(3).prefix("+ ")).on_hover_text(tr!("Added after scaling. The result is the property: pixels, percent, degrees or a frame counted from 0")).named(tr!("Offset of the value"));
+            let r_scale = ui.add(crate::interface::Number::new(&mut next.scale).range(-MAX_VALUE..=MAX_VALUE).speed(0.01).max_decimals(4).prefix("× ")).on_hover_text(tr!("The column's number times this")).named(tr!("Scale of the value"));
+            track(r_scale);
+            let r_offset = ui.add(crate::interface::Number::new(&mut next.offset).range(-MAX_VALUE..=MAX_VALUE).speed(0.5).max_decimals(3).prefix("+ ")).on_hover_text(tr!("Added after scaling. The result is the property: pixels, percent, degrees or a frame counted from 0")).named(tr!("Offset of the value"));
+            track(r_offset);
         });
     });
     form_row(ui, FORM_LABEL_DOCK, tr!("Between"), |ui| {
@@ -448,7 +463,13 @@ fn binding_rows(app: &mut App, ui: &mut egui::Ui, b: &Binding) {
             .on_hover_text(tr!("Between two rows: Linear goes straight from one value to the next; Step holds each row's value until the next row"))
             .set_name(tr!("Between rows"));
     });
-    if next != *b {
+    if let Some(resp) = &number_field {
+        crate::panels::transform_fields(app, &[resp], tr_noop!("Data Binding"), |app| {
+            if next != *b {
+                app.run("data.bind", binding_params(&next));
+            }
+        });
+    } else if next != *b {
         crate::panels::live(app, tr_noop!("Data Binding"), "data.bind", binding_params(&next));
     }
 }

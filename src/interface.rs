@@ -164,6 +164,23 @@ pub use controls::{
 mod fields;
 pub use fields::{Input, LIVE_EDITS, Number, edit_ended, entered, escaped, number_committed, prefix_scrubbed};
 
+/// Whether a Craft overlay (such as a field edit context menu or a Craft menu/select) is open.
+pub fn overlay_open(ctx: &Context) -> bool {
+    craft::ui::runtime::overlay::top(ctx).is_some()
+}
+
+/// Whether either an egui popup or a Craft overlay is open in this viewport.
+pub fn any_popup_open(ctx: &Context) -> bool {
+    egui::Popup::is_any_open(ctx) || overlay_open(ctx)
+}
+
+/// Keep a host egui popup open while a Craft overlay (such as a field's edit context menu)
+/// sits above it, so clicking a menu row that extends past the popup bounds runs the command
+/// instead of dismissing the popup.
+pub fn popup_close_behavior(ctx: &Context, base: egui::PopupCloseBehavior) -> egui::PopupCloseBehavior {
+    if overlay_open(ctx) { egui::PopupCloseBehavior::IgnoreClicks } else { base }
+}
+
 /// Whether keyboard focus is on a read-only selectable text stop (such as
 /// `SelectableText` or `Notice`), which accepts Copy, Select All and caret
 /// movement without editing text.
@@ -244,11 +261,62 @@ impl egui::plugin::Plugin for HostNavigation {
             });
         }
         let popup = egui::Popup::is_any_open(ctx);
+        if let Some(top) = craft::ui::runtime::overlay::top(ctx) {
+            // Craft's overlay (e.g. a field's edit context menu or a Craft menu/select) owns
+            // arrows and Tab; never redirect them to an enclosing egui popup or modal.
+            // While an egui popup is also open beneath it, Craft treats the pass as foreign
+            // (`areas::popup_open`) and leaves plain Escape/Enter to egui: forward non-repeat
+            // Escape to the overlay and translate non-repeat Enter on a Space-activatable Craft
+            // item to Space so Craft activates it without dismissing the host popup behind it.
+            if popup && !ctx.text_edit_focused() {
+                let space_activates = craft::ui::runtime::focus::focused_rec(ctx).is_some_and(|rec| !rec.stop.host && rec.stop.keys.activate.space());
+                let mut close_overlay = false;
+                raw.events.retain_mut(|event| {
+                    let Event::Key { key, physical_key, pressed: true, repeat, modifiers } = event else {
+                        return true;
+                    };
+                    if modifiers.any() {
+                        return true;
+                    }
+                    if *key == Key::Escape {
+                        if !*repeat {
+                            close_overlay = true;
+                        }
+                        return false;
+                    }
+                    if *key == Key::Enter {
+                        if *repeat {
+                            return false;
+                        }
+                        if space_activates {
+                            *key = Key::Space;
+                            *physical_key = Some(Key::Space);
+                        }
+                    }
+                    true
+                });
+                if close_overlay {
+                    ctx.data_mut(|d| d.insert_temp(Id::unique("anicraft_close_overlay"), top));
+                }
+            }
+            return;
+        }
         if !popup && ctx.memory(|m| m.top_modal_layer().is_none()) {
             return;
         }
-        // Record AccessKit Click targets and unmodified Enter/Space before Craft consumes them,
-        // so submenu rows in egui menus can distinguish keyboard/screen-reader opens from hover.
+        // Inside an open egui popup, Craft leaves plain Enter to egui (`record.foreign`), where
+        // egui's `key_pressed` would otherwise fire focused buttons/toggles on key auto-repeat.
+        if popup && !ctx.text_edit_focused() {
+            raw.events.retain(|event| {
+                !matches!(
+                    event,
+                    Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat: true, modifiers, .. } if !modifiers.any()
+                )
+            });
+        }
+        // Record AccessKit Click targets and unmodified non-repeat Enter/Space before Craft
+        // consumes them, so submenu rows in egui menus can distinguish keyboard/screen-reader
+        // opens from hover.
         let mut access_clicks = Vec::new();
         let mut key_activate = false;
         for event in &raw.events {
@@ -256,7 +324,7 @@ impl egui::plugin::Plugin for HostNavigation {
                 Event::AccessKitActionRequest(req) if req.action == egui::accesskit::Action::Click => {
                     access_clicks.push(req.target_node);
                 }
-                Event::Key { key: Key::Enter | Key::Space, pressed: true, modifiers, .. } if !modifiers.any() => {
+                Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat: false, modifiers, .. } if !modifiers.any() => {
                     key_activate = true;
                 }
                 _ => {}
@@ -348,6 +416,16 @@ impl egui::plugin::Plugin for EditorKeys {
         }
         // A menu above the host owns the first Escape. Taking the window
         // intent here would pass it through to the artwork behind the menu.
+        let close_overlay = ctx.data_mut(|d| {
+            let key = Id::unique("anicraft_close_overlay");
+            let id = d.get_temp::<Id>(key);
+            d.remove::<Id>(key);
+            id
+        });
+        if let Some(top) = close_overlay {
+            craft::ui::runtime::overlay::request_close(ctx, top, craft::ui::runtime::overlay::CloseReason::Escape);
+            return;
+        }
         if craft::ui::runtime::overlay::top(ctx).is_some() {
             return;
         }

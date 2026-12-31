@@ -113,7 +113,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             });
         });
     crate::a11y::name_title_bar(&shown, title);
-    if !egui::Popup::is_any_open(ctx) {
+    if !crate::interface::any_popup_open(ctx) {
         if !cancel && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
             cancel = true;
         } else if !submit && !cancel && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
@@ -249,5 +249,88 @@ mod tests {
         pass(&mut app, vec![key(Key::Escape)]);
         assert!(app.new_symbol.is_none(), "Escape from the focused Name field cancels the dialog");
         assert_eq!(app.s.doc.library.len(), before + 1, "a cancelled dialog creates nothing");
+    }
+
+    #[test]
+    fn picker_enter_escape_and_edit_menu_do_not_submit_or_cancel_new_symbol_dialog() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), None);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let pass = |app: &mut App, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let key_tap = |key| {
+            vec![
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        let click_at = |pos, button| {
+            (
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button, pressed: true, modifiers: egui::Modifiers::NONE },
+                ],
+                vec![egui::Event::PointerButton { pos, button, pressed: false, modifiers: egui::Modifiers::NONE }],
+            )
+        };
+        let center_of = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str| {
+            let b = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing {label:?}"));
+            egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+
+        app.invoke("library.new_symbol");
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = pass(&mut app, Vec::new());
+        }
+        let initial_kind = app.new_symbol.as_ref().expect("dialog open").kind;
+        let picker_pos = center_of(&nodes, "Type");
+
+        // Open Type picker and press Escape: closes only the picker, keeping the dialog open.
+        let (down, up) = click_at(picker_pos, egui::PointerButton::Primary);
+        pass(&mut app, down);
+        pass(&mut app, up);
+        pass(&mut app, Vec::new());
+        assert!(egui::Popup::is_any_open(&ctx), "Type picker opened");
+        pass(&mut app, key_tap(Key::Escape));
+        pass(&mut app, Vec::new());
+        assert!(!egui::Popup::is_any_open(&ctx), "Escape closed the Type picker");
+        assert!(app.new_symbol.is_some(), "closing the Type picker with Escape must keep Create New Symbol open");
+
+        // Re-open Type picker, step into the list and to the next kind, confirm with Enter: changes kind and keeps dialog open.
+        let (down, up) = click_at(picker_pos, egui::PointerButton::Primary);
+        pass(&mut app, down);
+        pass(&mut app, up);
+        pass(&mut app, Vec::new());
+        assert!(egui::Popup::is_any_open(&ctx), "Type picker re-opened");
+        pass(&mut app, key_tap(Key::ArrowDown));
+        pass(&mut app, Vec::new());
+        pass(&mut app, key_tap(Key::ArrowDown));
+        pass(&mut app, Vec::new());
+        pass(&mut app, key_tap(Key::Enter));
+        pass(&mut app, Vec::new());
+        assert!(!egui::Popup::is_any_open(&ctx), "Enter closed the Type picker");
+        let after_kind = app.new_symbol.as_ref().expect("confirming Type picker with Enter must keep Create New Symbol open").kind;
+        assert_ne!(after_kind, initial_kind, "ArrowDown + Enter selected a different symbol type");
+
+        // Right-clicking the Name field opens Craft's EditMenu; Escape closes only EditMenu.
+        let name_pos = center_of(&nodes, "Name");
+        let (down, up) = click_at(name_pos, egui::PointerButton::Secondary);
+        pass(&mut app, down);
+        pass(&mut app, up);
+        pass(&mut app, Vec::new());
+        assert!(crate::interface::overlay_open(&ctx), "Name field EditMenu opened");
+        pass(&mut app, key_tap(Key::Escape));
+        pass(&mut app, Vec::new());
+        assert!(!crate::interface::overlay_open(&ctx), "Escape closed Name field EditMenu");
+        assert!(app.new_symbol.is_some(), "closing EditMenu with Escape must keep Create New Symbol open");
     }
 }

@@ -355,7 +355,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .min_width(420.0)
         .show(ctx, |ui| body(app, &mut ed, ui, &ease));
     a11y::name_title_bar(&shown, title);
-    let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+    let esc = !crate::interface::any_popup_open(ctx) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     if open && !esc {
         app.ease = Some(ed);
     }
@@ -420,9 +420,9 @@ fn body(app: &mut App, ed: &mut EaseEditor, ui: &mut egui::Ui, ease: &Easing) {
             let mut v = *s;
             ui.caption(text(Type::Label, tr!("Strength")));
             let r = with_type(ui, Type::Data, |ui| ui.add(crate::interface::Number::new(&mut v).range(-100.0..=100.0).speed(1.0).max_decimals(0))).named(tr!("Classic ease strength"));
-            if r.changed() {
-                crate::panels::live(app, tr_noop!("Ease"), "ease.set", ed.with(json!({"easing": {"classic": v}})));
-            }
+            crate::panels::transform_fields(app, &[&r], tr_noop!("Ease"), |app| {
+                app.run("ease.set", ed.with(json!({"easing": {"classic": v}})));
+            });
         }
     });
     ui.add_space(4.0);
@@ -443,9 +443,9 @@ fn body(app: &mut App, ed: &mut EaseEditor, ui: &mut egui::Ui, ease: &Easing) {
                     let rx = with_type(ui, Type::Data, |ui| ui.add(crate::interface::Number::new(&mut x).range(0.0..=100.0).speed(0.5).max_decimals(1).suffix(" %"))).named(tr!("Point time"));
                     ui.caption(text(Type::Label, tr!("Value")));
                     let ry = with_type(ui, Type::Data, |ui| ui.add(crate::interface::Number::new(&mut y).range(-1000.0..=1000.0).speed(0.5).max_decimals(1).suffix(" %"))).named(tr!("Point value"));
-                    if rx.changed() || ry.changed() {
-                        crate::panels::live(app, tr_noop!("Ease point"), "ease.move_point", ed.with(json!({"index": i, "x": x / 100.0, "y": y / 100.0})));
-                    }
+                    crate::panels::transform_fields(app, &[&rx, &ry], tr_noop!("Ease point"), |app| {
+                        app.run("ease.move_point", ed.with(json!({"index": i, "x": x / 100.0, "y": y / 100.0})));
+                    });
                     let mut smooth = p.smooth;
                     if crate::theme::checkbox(ui, &mut smooth, tr!("Smooth")).on_hover_text(tr!("Handles in line (S); off: a corner")).changed() {
                         app.run("ease.convert_point", ed.with(json!({"index": i, "smooth": smooth})));
@@ -923,5 +923,88 @@ mod tests {
         assert_eq!(edit.role(), AkRole::MenuItem, "Edit Ease… command is a menu item");
         assert_eq!(edit.is_selected(), None);
         assert_eq!(edit.toggled(), None);
+    }
+
+    /// Scrubbing Classic ease strength or Point time in Custom Ease and pressing Escape restores
+    /// the original ease, keeps the Custom Ease window open, and leaves zero undo steps.
+    #[test]
+    fn escape_on_point_time_field_reverts_preset_ease_without_undo_step() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = app(&ctx);
+        let classic = Easing::Classic(40.0);
+        app.run("timeline.set_easing", json!({"easing": {"classic": 40.0}}));
+        open_here(&mut app);
+        let current_ease = |app: &App| app.ease.as_ref().and_then(|ed| ease_now(app, ed));
+        assert_eq!(current_ease(&app), Some(classic.clone()));
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 640.0));
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                show(app, ui.ctx());
+            });
+            out.textures_delta.clear();
+            app.finish_live_gesture(&ctx);
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = draw(&mut app, vec![]);
+        }
+        let field_center = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str| {
+            let b = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing {label:?}"));
+            pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let esc = || {
+            vec![
+                egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                egui::Event::Key { key: Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ]
+        };
+
+        // 1. Classic ease strength: scrub + Escape restores Classic(40.0) with 0 undo steps.
+        let strength_pt = field_center(&nodes, "Classic ease strength");
+        let undo0 = app.s.history().undo_len();
+        draw(&mut app, vec![egui::Event::PointerMoved(strength_pt), press(strength_pt, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(strength_pt + vec2(30.0, 0.0))]);
+        draw(&mut app, vec![egui::Event::PointerMoved(strength_pt + vec2(60.0, 0.0))]);
+        assert_ne!(current_ease(&app), Some(classic.clone()), "dragging Classic ease strength edited ease live");
+        assert!(app.s.in_gesture(), "drag opened a live gesture");
+        draw(&mut app, esc());
+        draw(&mut app, vec![press(strength_pt + vec2(60.0, 0.0), false)]);
+        draw(&mut app, vec![]);
+        assert_eq!(current_ease(&app), Some(classic), "Escape restored Classic(40.0)");
+        assert!(app.ease.is_some(), "Escape from Classic ease strength kept Custom Ease open");
+        assert!(!app.s.in_gesture(), "Escape ended live gesture");
+        assert_eq!(app.s.history().undo_len(), undo0, "Escape left zero undo steps");
+
+        // 2. Point time on an interior point: scrub + Escape restores prior curve with 0 undo steps.
+        let params = app.ease.as_ref().unwrap().with(json!({"t": 0.5}));
+        let added = app.run("ease.add_point", params).expect("add interior point");
+        let idx = added["index"].as_u64().expect("point index") as usize;
+        app.ease.as_mut().unwrap().selected = Some(idx);
+        let before_custom = current_ease(&app).expect("custom ease");
+        for _ in 0..3 {
+            nodes = draw(&mut app, vec![]);
+        }
+        let time_pt = field_center(&nodes, "Point time");
+        let undo1 = app.s.history().undo_len();
+        draw(&mut app, vec![egui::Event::PointerMoved(time_pt), press(time_pt, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(time_pt + vec2(30.0, 0.0))]);
+        draw(&mut app, vec![egui::Event::PointerMoved(time_pt + vec2(60.0, 0.0))]);
+        assert_ne!(current_ease(&app), Some(before_custom.clone()), "dragging Point time moved the point live");
+        draw(&mut app, esc());
+        draw(&mut app, vec![press(time_pt + vec2(60.0, 0.0), false)]);
+        draw(&mut app, vec![]);
+        assert_eq!(current_ease(&app), Some(before_custom), "Escape restored the point time");
+        assert!(app.ease.is_some(), "Escape from Point time kept Custom Ease open");
+        assert!(!app.s.in_gesture(), "Escape ended live gesture");
+        assert_eq!(app.s.history().undo_len(), undo1, "Escape left zero undo steps");
     }
 }

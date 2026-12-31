@@ -172,17 +172,26 @@ pub fn layout_job(runs: &[TextRun], last: &str, text: &str, zoom: f32, wrap: f32
 
 /// Applies the editor's runs to the block on the stage (one undo step) when it exists, so the
 /// change shows there now.
-fn push(app: &mut App, label: &'static str) {
+fn push(app: &mut App, label: &'static str, field: Option<&egui::Response>) {
     let Some(te) = app.text_edit.as_mut() else { return };
-    te.focus = true;
+    if field.is_none_or(|r| !crate::interface::holds_focus(r) && !r.dragged()) {
+        te.focus = true;
+    }
     let Some(id) = te.element else { return };
     if te.text.trim().is_empty() {
         return;
     }
     let p = te.edit_params();
     te.original = te.text.clone();
-    app.run("element.select", json!({"ids": [id.0]}));
-    crate::panels::live(app, label, "text.edit", p);
+    if let Some(resp) = field {
+        crate::panels::transform_fields(app, &[resp], label, |app| {
+            app.run("element.select", json!({"ids": [id.0]}));
+            app.run("text.edit", p);
+        });
+    } else {
+        app.run("element.select", json!({"ids": [id.0]}));
+        crate::panels::live(app, label, "text.edit", p);
+    }
 }
 
 /// Properties while typing on the stage: the selected characters' style (mixed values marked)
@@ -225,13 +234,41 @@ pub fn selection_rows(app: &mut App, ui: &mut egui::Ui) {
         edit.or(more)
     });
     app.text_props_rect = Some(r.response.rect);
-    let Some((label, p)) = r.inner else { return };
-    let (cp, pp) = (CharPatch::parse(&p).unwrap_or_default(), ParaPatch::parse(&p).unwrap_or_default());
+    let Some(edit) = r.inner else { return };
+    if let Some(resp) = &edit.field
+        && crate::interface::escaped(resp)
+    {
+        crate::panels::transform_fields(app, &[resp], edit.label, |_| {});
+        let restored = app.text_edit.as_ref().and_then(|te| te.element).and_then(|id| {
+            let from_sel = app.s.selected_elements().into_iter().find_map(|(_, el)| match &el.kind {
+                anicraft_engine::doc::ElementKind::Text(t) if el.id == id => Some((t.styled_runs(), t.paragraph_styles())),
+                _ => None,
+            });
+            from_sel.or_else(|| {
+                app.s.active_layer().and_then(|l| anicraft_engine::doc::evaluate_layer_elements(l, app.s.frame)).and_then(|(_, els)| {
+                    els.iter().find_map(|el| match &el.kind {
+                        anicraft_engine::doc::ElementKind::Text(t) if el.id == id => Some((t.styled_runs(), t.paragraph_styles())),
+                        _ => None,
+                    })
+                })
+            })
+        });
+        if let Some(te) = app.text_edit.as_mut() {
+            if let Some((runs, paras)) = restored {
+                te.runs = runs;
+                te.paras = paras;
+                te.pending = None;
+            }
+            te.focus = true;
+        }
+        return;
+    }
+    let (cp, pp) = (CharPatch::parse(&edit.params).unwrap_or_default(), ParaPatch::parse(&edit.params).unwrap_or_default());
     if let Some(te) = app.text_edit.as_mut() {
         te.restyle(&cp);
         te.repara(&pp);
     }
-    push(app, label);
+    push(app, edit.label, edit.field.as_ref());
 }
 
 /// Before the editor sees this frame's input: Copy and Cut keep the selection's styles, and a

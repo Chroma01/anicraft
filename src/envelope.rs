@@ -129,7 +129,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .min_size([420.0, 2.0 * LANE_H + RULER_H + 120.0])
         .show(ctx, |ui| body(app, &mut ed, ui, &t));
     crate::a11y::name_title_bar(&shown, &title);
-    let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let esc = !crate::interface::any_popup_open(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     if open && !esc {
         app.envelope = Some(ed);
     }
@@ -367,27 +367,43 @@ fn body(app: &mut App, ed: &mut EnvelopeEditor, ui: &mut egui::Ui, t: &Target) {
                 ui.caption(text(Type::Label, tr!("Point {index} of {count}", index = i + 1, count = pts.len())));
                 let lo = i.checked_sub(1).and_then(|j| pts.get(j)).map_or(0.0, |n| n.at);
                 let hi = pts.get(i + 1).map_or(MAX_ENVELOPE_SECONDS, |n| n.at);
-                let mut edit = false;
+                let mut point_field: Option<egui::Response> = None;
+                let mut record_point = |r: egui::Response| {
+                    if crate::interface::escaped(&r) || (r.changed() && point_field.as_ref().is_none_or(|prev| !crate::interface::escaped(prev))) {
+                        point_field = Some(r);
+                    }
+                };
                 with_type(ui, Type::Data, |ui| {
                     if ed.frames {
                         let mut f = q.at * f64::from(fps);
-                        edit |= ui.add(crate::interface::Number::new(&mut f).range(lo * f64::from(fps)..=hi * f64::from(fps)).speed(0.1).max_decimals(1).suffix(" f").name(tr!("Point time"))).changed();
-                        q.at = f / f64::from(fps);
+                        let r = ui.add(crate::interface::Number::new(&mut f).range(lo * f64::from(fps)..=hi * f64::from(fps)).speed(0.1).max_decimals(1).suffix(" f").name(tr!("Point time")));
+                        if r.changed() {
+                            q.at = f / f64::from(fps);
+                        }
+                        record_point(r);
                     } else {
-                        edit |= ui.add(crate::interface::Number::new(&mut q.at).range(lo..=hi).speed(0.005).max_decimals(3).suffix(" s").name(tr!("Point time"))).changed();
+                        let r = ui.add(crate::interface::Number::new(&mut q.at).range(lo..=hi).speed(0.005).max_decimals(3).suffix(" s").name(tr!("Point time")));
+                        record_point(r);
                     }
                     for (left, v) in [(true, &mut q.left), (false, &mut q.right)] {
                         ui.caption(text(Type::Label, if left { tr!("Left") } else { tr!("Right") }));
                         let mut pct = f64::from(*v) * 100.0;
-                        if ui.add(crate::interface::Number::new(&mut pct).range(0.0..=100.0).speed(0.5).max_decimals(0).suffix(" %").name(if left { tr!("Left channel volume") } else { tr!("Right channel volume") })).changed() {
+                        let r = ui.add(crate::interface::Number::new(&mut pct).range(0.0..=100.0).speed(0.5).max_decimals(0).suffix(" %").name(if left { tr!("Left channel volume") } else { tr!("Right channel volume") }));
+                        if r.changed() {
                             *v = (pct / 100.0) as f32;
-                            edit = true;
                         }
+                        record_point(r);
                     }
                 });
-                if edit && let Some(slot) = pts.get_mut(i) {
-                    *slot = q;
-                    changed = Some((tr_noop!("Envelope Point"), true));
+                if let Some(resp) = point_field {
+                    if let Some(slot) = pts.get_mut(i) {
+                        *slot = q;
+                    }
+                    let list: Vec<serde_json::Value> = clean_points(&pts).iter().map(|p| json!({"at": p.at, "left": p.left, "right": p.right})).collect();
+                    let p = json!({"layer": ed.layer.0, "frame": ed.frame, "envelope": list});
+                    crate::panels::transform_fields(app, &[&resp], tr_noop!("Envelope Point"), |app| {
+                        app.run("sound.set", p);
+                    });
                 }
                 if ui.add_enabled(pts.len() > 1, crate::interface::Action::new(tr!("Delete Point"))).on_hover_text(tr!("A sound keeps at least one point")).clicked() {
                     pts.remove(i);
@@ -412,9 +428,11 @@ fn body(app: &mut App, ed: &mut EnvelopeEditor, ui: &mut egui::Ui, t: &Target) {
                 ui.caption(text(Type::Label, if is_in { tr!("In") } else { tr!("Out") }));
                 let mut v = at * unit;
                 let hint = if is_in { tr!("Where in the sound each play starts") } else { tr!("Where in the sound each play ends") };
-                if ui.add(crate::interface::Number::new(&mut v).range(lo * unit..=hi * unit).speed(speed).max_decimals(decimals).suffix(suffix)).on_hover_text(hint).named(if is_in { tr!("In point") } else { tr!("Out point") }).changed() {
-                    set_trim(app, ed, key, (v / unit).clamp(lo, hi));
-                }
+                let r = ui.add(crate::interface::Number::new(&mut v).range(lo * unit..=hi * unit).speed(speed).max_decimals(decimals).suffix(suffix)).on_hover_text(hint).named(if is_in { tr!("In point") } else { tr!("Out point") });
+                let label = if key == "in_sec" { tr_noop!("Move In Point") } else { tr_noop!("Move Out Point") };
+                crate::panels::transform_fields(app, &[&r], label, |app| {
+                    app.run("sound.set", json!({"layer": ed.layer.0, "frame": ed.frame, key: (v / unit).clamp(lo, hi)}));
+                });
             }
         });
         let whole = t.part.0 == 0 && t.part.1 == t.sound.frames;

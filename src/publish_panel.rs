@@ -424,6 +424,13 @@ fn set(app: &mut App, f: PublishFormat, key: &str, v: Value, drag: bool) {
     }
 }
 
+fn set_field(app: &mut App, resp: &egui::Response, f: PublishFormat, key: &str, v: Value) {
+    let p = json!({"format": f.key(), key: v});
+    crate::panels::transform_fields(app, &[resp], tr_noop!("Publish Settings"), |app| {
+        app.run("publish.settings_set", p);
+    });
+}
+
 fn check(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, key: &str, mut on: bool, label: &str, tip: &str) {
     ui.horizontal(|ui| {
         ui.add_space(FORM_LABEL_DIALOG + ui.spacing().item_spacing.x);
@@ -437,9 +444,7 @@ fn scale_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, scale: f32) {
     let mut pct = (scale * 100.0).round();
     form_row(ui, FORM_LABEL_DIALOG, tr!("Scale"), |ui| {
         let r = ui.add(crate::interface::Number::new(&mut pct).range(1.0..=800.0).suffix(" %").speed(1.0).name(tr!("Scale")));
-        if r.changed() {
-            set(app, f, "scale", json!(pct / 100.0), true);
-        }
+        set_field(app, &r, f, "scale", json!(pct / 100.0));
         let s = &app.s.doc.stage;
         ui.caption(text(Type::Data, format!("{} × {}", (s.width as f32 * pct / 100.0).ceil(), (s.height as f32 * pct / 100.0).ceil())));
     });
@@ -455,9 +460,8 @@ fn plays_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, plays: u32) {
         if !forever {
             let mut n = plays.max(1);
             ui.caption(text(Type::Label, tr!("Plays")));
-            if ui.add(crate::interface::Number::new(&mut n).range(1..=anicraft_engine::doc::publish::MAX_PLAYS).speed(0.1).name(tr!("Plays"))).changed() {
-                set(app, f, "loop", json!(n), true);
-            }
+            let r = ui.add(crate::interface::Number::new(&mut n).range(1..=anicraft_engine::doc::publish::MAX_PLAYS).speed(0.1).name(tr!("Plays")));
+            set_field(app, &r, f, "loop", json!(n));
         }
     });
 }
@@ -485,12 +489,11 @@ fn optional_number(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, o: Option
         if crate::theme::checkbox(ui, &mut auto, o.unset).named(&name).on_hover_text(o.tip).changed() {
             set(app, f, o.key, if auto { Value::Null } else { json!(o.start) }, false);
         }
-        if let Some(mut n) = o.value
+        if let Some(mut n) = o.value {
             // A value out of range (crf 60 after renaming a WebM to .mp4) stays as it is, for
             // the note below to report, instead of being changed without a word.
-            && ui.add(crate::interface::Number::new(&mut n).range(o.range).suffix(o.suffix).speed(0.2)).named(o.label).on_hover_text(o.tip).changed()
-        {
-            set(app, f, o.key, json!(n), true);
+            let r = ui.add(crate::interface::Number::new(&mut n).range(o.range).suffix(o.suffix).speed(0.2)).named(o.label).on_hover_text(o.tip);
+            set_field(app, &r, f, o.key, json!(n));
         }
     });
 }
@@ -628,13 +631,11 @@ fn range_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, r: FrameRange) 
         }
         let mut to = next_to.unwrap_or(last).saturating_add(1);
         let mut from = next_from.unwrap_or(0).min(to.saturating_sub(1)).saturating_add(1);
-        if ui.add(crate::interface::Number::new(&mut from).range(1..=to.max(1)).speed(0.2).name(tr!("First frame"))).changed() {
-            set(app, f, "from", json!(from.saturating_sub(1)), true);
-        }
+        let r_from = ui.add(crate::interface::Number::new(&mut from).range(1..=to.max(1)).speed(0.2).name(tr!("First frame")));
+        set_field(app, &r_from, f, "from", json!(from.saturating_sub(1)));
         ui.caption(text(Type::Label, tr!("to")));
-        if ui.add(crate::interface::Number::new(&mut to).range(from..=total.max(from)).speed(0.2).name(tr!("Last frame"))).changed() {
-            set(app, f, "to", json!(to.saturating_sub(1)), true);
-        }
+        let r_to = ui.add(crate::interface::Number::new(&mut to).range(from..=total.max(from)).speed(0.2).name(tr!("Last frame")));
+        set_field(app, &r_to, f, "to", json!(to.saturating_sub(1)));
     });
 }
 
@@ -647,9 +648,8 @@ fn frame_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, frame: u32) {
     }
     let mut shown = clamped.saturating_add(1);
     form_row(ui, FORM_LABEL_DIALOG, tr!("Frame"), |ui| {
-        if ui.add(crate::interface::Number::new(&mut shown).range(1..=total.max(1)).speed(0.2).name(tr!("Frame to publish"))).changed() {
-            set(app, f, "frame", json!(shown.saturating_sub(1)), true);
-        }
+        let r = ui.add(crate::interface::Number::new(&mut shown).range(1..=total.max(1)).speed(0.2).name(tr!("Frame to publish")));
+        set_field(app, &r, f, "frame", json!(shown.saturating_sub(1)));
         if ui.action(tr!("Playhead")).on_hover_text(tr!("The frame the playhead is on")).clicked() {
             let movie = app.s.doc.scene_start(app.s.scene).saturating_add(app.s.frame);
             set(app, f, "frame", json!(movie), false);
@@ -714,9 +714,8 @@ fn options(app: &mut App, ui: &mut egui::Ui, f: PublishFormat) {
                     set(app, f, "columns", json!(cols), true);
                 }
                 ui.caption(text(Type::Label, tr!("Padding")));
-                if ui.add(crate::interface::Number::new(&mut pad).range(0..=256).suffix(" px").speed(0.2).name(tr!("Padding"))).changed() {
-                    set(app, f, "padding", json!(pad), true);
-                }
+                let r_pad = ui.add(crate::interface::Number::new(&mut pad).range(0..=256).suffix(" px").speed(0.2).name(tr!("Padding")));
+                set_field(app, &r_pad, f, "padding", json!(pad));
             });
             check(app, ui, f, "background", sh.background, tr!("Stage colour as background"), tr!("Off: transparent"));
         }

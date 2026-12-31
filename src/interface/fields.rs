@@ -381,6 +381,10 @@ impl<N: Numeric> Widget for Number<'_, N> {
             }
         }
         if prefix_escaped || edit.escaped {
+            // A scrub or draft Escape was handled by this field: consume any
+            // Escape re-injected for window handlers so an enclosing window or
+            // flyout does not also close on the same key press.
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             let pass = ui.ctx().cumulative_pass_nr();
             ui.data_mut(|d| d.insert_temp(id.with("escaped"), pass));
         }

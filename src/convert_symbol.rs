@@ -192,7 +192,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                         if ui.action(tr!("OK")).clicked() {
                             submit = true;
                         }
-                        if ui.action(tr!("Cancel")).clicked() || (!egui::Popup::is_any_open(ctx) && ui.input(|i| i.key_pressed(Key::Escape))) {
+                        if ui.action(tr!("Cancel")).clicked() || (!crate::interface::any_popup_open(ctx) && ui.input(|i| i.key_pressed(Key::Escape))) {
                             cancel = true;
                         }
                     });
@@ -231,7 +231,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                         if cancel_btn.clicked() {
                             cancel = true;
                         }
-                        if !egui::Popup::is_any_open(ctx) {
+                        if !crate::interface::any_popup_open(ctx) {
                             if ui.input(|i| i.key_pressed(Key::Escape)) {
                                 cancel = true;
                             } else if !cancel_btn.has_focus() && !kind_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {

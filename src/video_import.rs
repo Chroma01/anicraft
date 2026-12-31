@@ -281,16 +281,17 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
 
 /// OK and Cancel (`ok`: the first button's label; `None`: only Close).
 fn buttons(ui: &mut egui::Ui, ok: Option<&str>, submit: &mut bool, close: &mut bool) {
+    let popup = crate::interface::any_popup_open(ui.ctx());
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if let Some(ok) = ok {
             let r = ui.add(crate::interface::Action::new(ok).min_size(egui::vec2(96.0, TARGET)));
-            if r.clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+            if r.clicked() || (!popup && ui.input(|i| i.key_pressed(Key::Enter))) {
                 *submit = true;
             }
         }
         let label = if ok.is_some() { tr!("Cancel") } else { tr!("Close") };
-        if ui.add(crate::interface::Action::new(label).min_size(egui::vec2(96.0, TARGET))).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+        if ui.add(crate::interface::Action::new(label).min_size(egui::vec2(96.0, TARGET))).clicked() || (!popup && ui.input(|i| i.key_pressed(Key::Escape))) {
             *close = true;
         }
     });

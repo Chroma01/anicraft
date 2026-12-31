@@ -5179,7 +5179,7 @@ impl App {
                     if ui.action(tr!("OK")).clicked() {
                         submit = true;
                     }
-                    if ui.action(tr!("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if ui.action(tr!("Cancel")).clicked() || (!crate::interface::any_popup_open(ctx) && ui.input(|i| i.key_pressed(Key::Escape))) {
                         cancel = true;
                     }
                 });
@@ -6301,6 +6301,72 @@ mod clipboard_key_tests {
         pass(&mut app, vec![Event::Text(" in".into())]);
         let query = app.palette.as_ref().expect("palette stayed open").query.as_str();
         assert_eq!(query, "zoom in", "typing appended after clicking the hint line a second time");
+    }
+
+    #[test]
+    fn command_palette_edit_menu_keeps_focus_and_does_not_execute_command() {
+        use eframe::App as _;
+        let (ctx, mut app) = app();
+        ctx.enable_accesskit();
+        app.palette = Some(crate::dialogs::Palette::default());
+        let pass = |app: &mut App, events: Vec<Event>| {
+            let mut raw = input(Modifiers::NONE, events);
+            app.raw_input_hook(&ctx, &mut raw);
+            let mut out = ctx.run_ui(raw, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let key_tap = |key| {
+            vec![
+                Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ]
+        };
+        for _ in 0..4 {
+            pass(&mut app, vec![]);
+        }
+        pass(&mut app, vec![Event::Text("zoom".into())]);
+        let nodes = pass(&mut app, vec![]);
+        let field_bounds = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Command palette"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("the palette field");
+        let field_pt = egui::pos2(((field_bounds.x0 + field_bounds.x1) * 0.5) as f32, ((field_bounds.y0 + field_bounds.y1) * 0.5) as f32);
+
+        // Right-click the palette input to open Craft's shared field EditMenu.
+        pass(&mut app, vec![
+            Event::PointerMoved(field_pt),
+            Event::PointerButton { pos: field_pt, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        pass(&mut app, vec![Event::PointerButton { pos: field_pt, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+        for _ in 0..3 {
+            pass(&mut app, vec![]);
+        }
+        assert!(crate::interface::overlay_open(&ctx), "EditMenu stayed open instead of palette stealing focus back");
+        assert!(app.palette.is_some(), "palette stayed open while EditMenu is open");
+
+        // Pressing ArrowDown + Enter runs the focused EditMenu command without executing the palette command.
+        pass(&mut app, key_tap(egui::Key::ArrowDown));
+        pass(&mut app, vec![]);
+        assert!(crate::interface::overlay_open(&ctx), "ArrowDown stayed inside EditMenu");
+        pass(&mut app, key_tap(egui::Key::Enter));
+        pass(&mut app, vec![]);
+        assert!(!crate::interface::overlay_open(&ctx), "Enter closed EditMenu");
+        assert!(app.palette.is_some(), "activating an EditMenu item must not execute/close the Command Palette");
+
+        // Re-open EditMenu and press Escape: closes only EditMenu, keeping the Command Palette open.
+        pass(&mut app, vec![
+            Event::PointerMoved(field_pt),
+            Event::PointerButton { pos: field_pt, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        pass(&mut app, vec![Event::PointerButton { pos: field_pt, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+        pass(&mut app, vec![]);
+        assert!(crate::interface::overlay_open(&ctx), "EditMenu re-opened");
+        pass(&mut app, key_tap(egui::Key::Escape));
+        pass(&mut app, vec![]);
+        assert!(!crate::interface::overlay_open(&ctx), "Escape closed EditMenu");
+        assert!(app.palette.is_some(), "closing EditMenu with Escape must keep the Command Palette open");
     }
 
     #[test]

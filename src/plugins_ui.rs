@@ -251,7 +251,11 @@ fn dialog(app: &mut App, ctx: &egui::Context) {
         ui.add_space(2.0);
         ui.caption(text(Type::Caption, tr!("Enter applies · Esc cancels · one undo step")));
     });
-    let (esc, enter) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::Escape), i.consume_key(egui::Modifiers::NONE, Key::Enter)));
+    let (esc, enter) = if crate::interface::any_popup_open(ctx) {
+        (false, false)
+    } else {
+        ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::Escape), i.consume_key(egui::Modifiers::NONE, Key::Enter)))
+    };
     cancel |= esc;
     ok |= enter && !cancel;
     if changed {

@@ -245,7 +245,7 @@ fn save_window(app: &mut App, ctx: &egui::Context) {
             });
         });
     a11y::name_title_bar(&shown, title);
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    if !crate::interface::any_popup_open(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         cancel = true;
     }
     if !open || cancel {
@@ -337,7 +337,7 @@ fn manage_window(app: &mut App, ctx: &egui::Context) {
                     let enter = crate::interface::entered(&r);
                     if ui.action(tr!("Rename")).clicked() || enter {
                         acts.push(Act::Rename(c.name.clone(), typed.trim().to_string()));
-                    } else if ui.action(tr!("Cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    } else if ui.action(tr!("Cancel")).clicked() || (!crate::interface::any_popup_open(ctx) && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
                         renaming = None;
                     }
                     app.macros.manage.renaming = renaming;

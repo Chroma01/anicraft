@@ -228,7 +228,10 @@ pub fn buttons(app: &mut App, ui: &mut egui::Ui) {
     if std::mem::take(&mut app.onion_ui.open_menu) {
         egui::Popup::open_id(ui.ctx(), egui::Id::unique(MENU_ID));
     }
-    let shown = egui::Popup::menu(&resp).id(egui::Id::unique(MENU_ID)).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    let shown = egui::Popup::menu(&resp)
+        .id(egui::Id::unique(MENU_ID))
+        .close_behavior(crate::interface::popup_close_behavior(ui.ctx(), egui::PopupCloseBehavior::CloseOnClickOutside))
+        .show(|ui| {
         ui.set_min_width(230.0);
         menu(app, ui);
     });

@@ -467,9 +467,9 @@ impl Widget for Action {
             if ui.is_enabled() && (focused || ui.rect_contains_pointer(rect)) {
                 ui.painter().rect_filled(rect, T.rc(), if focused { T.accent_dim } else { T.hover });
             }
-            let keyed = focused && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
             let output = row.show_at(ui, rect);
             let mut response = output.response;
+            let keyed = focused && response.enabled() && take_activate(ui, &[egui::Key::Enter, egui::Key::Space]);
             if in_picker && self.check.is_none() {
                 if let Some(selected) = self.selected {
                     ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -501,7 +501,7 @@ impl Widget for Action {
             let styled = text.job.sections.iter().any(|run| {
                 run.format.italics || !run.format.underline.is_empty() || (run.format.color != Color32::PLACEHOLDER && run.format.color != T.text)
             });
-            let response = if self.format_mark || mono || styled {
+            let mut response = if self.format_mark || mono || styled {
                 // The mark or styled label demonstrates its style (formatting marks, monospace keys,
                 // History's dimmed/italic rows). Craft keeps the name, face, input and focus while
                 // the measured galley preserves colour, italics and underline.
@@ -514,10 +514,18 @@ impl Widget for Action {
                 frame_edge(ui, &response, rect, Some(selected));
                 response
             };
+            if in_menu
+                && response.enabled()
+                && !response.clicked()
+                && ui.memory(|m| m.has_focus(response.id))
+                && take_activate(ui, &[egui::Key::Enter])
+            {
+                response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+            }
             with_secondary_click(ui, response)
         } else {
             let button = face(&label, in_menu, self.fill, self.small).id(id);
-            let response = if mono || tinted_label {
+            let mut response = if mono || tinted_label {
                 let response = button.painted("").show_at(ui, rect).response;
                 ui.painter().with_clip_rect(rect).galley(rect.center() - text.size() * 0.5, text, T.text);
                 response
@@ -525,6 +533,14 @@ impl Widget for Action {
                 button.show_at(ui, rect).response
             };
             frame_edge(ui, &response, rect, None);
+            if in_menu
+                && response.enabled()
+                && !response.clicked()
+                && ui.memory(|m| m.has_focus(response.id))
+                && take_activate(ui, &[egui::Key::Enter])
+            {
+                response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+            }
             with_secondary_click(ui, response)
         };
         if response.id != id {
@@ -539,6 +555,26 @@ impl Widget for Action {
         }
         response
     }
+}
+
+/// Consume one unmodified activation key press (e.g. Enter or Space) in an egui popup.
+/// Key auto-repeats (`repeat: true`) are already stripped from raw input by `HostNavigation`.
+fn take_activate(ui: &Ui, keys: &[egui::Key]) -> bool {
+    ui.input_mut(|input| {
+        let pos = input.events.iter().position(|event| {
+            matches!(
+                event,
+                egui::Event::Key { key, pressed: true, modifiers, .. }
+                    if !modifiers.any() && keys.contains(key)
+            )
+        });
+        if let Some(pos) = pos {
+            input.events.remove(pos);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// Restore the editor’s light and high-contrast button borders on flat Craft faces.
@@ -663,11 +699,19 @@ pub struct Picker {
     width: Option<f32>,
     height: Option<f32>,
     truncate: bool,
+    close_behavior: egui::PopupCloseBehavior,
 }
 
 impl Picker {
     pub fn new(widget_key: impl egui::AsIdSalt) -> Self {
-        Self { widget_key: egui::IdSalt::new(widget_key), value: WidgetText::default(), width: None, height: None, truncate: false }
+        Self {
+            widget_key: egui::IdSalt::new(widget_key),
+            value: WidgetText::default(),
+            width: None,
+            height: None,
+            truncate: false,
+            close_behavior: egui::PopupCloseBehavior::CloseOnClick,
+        }
     }
     pub fn selected_text(mut self, value: impl Into<WidgetText>) -> Self {
         self.value = value.into();
@@ -685,9 +729,14 @@ impl Picker {
         self.truncate = true;
         self
     }
+    pub fn close_behavior(mut self, behavior: egui::PopupCloseBehavior) -> Self {
+        self.close_behavior = behavior;
+        self
+    }
     pub fn show_ui<R>(self, ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
         let id = ui.make_persistent_id(self.widget_key);
         let list = id.with("popup");
+        let was_open = egui::Popup::is_id_open(ui.ctx(), list);
         let value = self.value.text().to_owned();
         let mut width = self.width.unwrap_or(ui.spacing().combo_width);
         let mut face = Button::new(value.clone())
@@ -695,7 +744,7 @@ impl Picker {
             .align(craft::ui::primitives::HAlign::Start)
             .trailing_icon(craft::behavior::IconId::new("chevron_down"))
             .popup(craft::ui::contract::PopupKind::Listbox)
-            .expanded(egui::Popup::is_id_open(ui.ctx(), list));
+            .expanded(was_open);
         if !self.truncate {
             let text = self.value.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Button);
             width = width.max(text.size().x + ui.spacing().icon_width + ui.spacing().icon_spacing + 2. * ui.spacing().button_padding.x);
@@ -723,7 +772,7 @@ impl Picker {
         let height = self.height.unwrap_or(ui.spacing().combo_height);
         // A pointer can open a picker without giving it host focus. Start Tab traversal from this
         // field so that the first Tab goes into the list, even when the menu bar was focused.
-        if response.clicked() && !egui::Popup::is_id_open(ui.ctx(), list) {
+        if response.clicked() && !was_open {
             response.request_focus();
             super::focus(&response);
         }
@@ -731,6 +780,7 @@ impl Picker {
             .id(list)
             .width(rect.width())
             .max_height_from_constrain(true)
+            .close_behavior(super::popup_close_behavior(ui.ctx(), self.close_behavior))
             .style(egui::style::StyleModifier::default())
             .show(|ui| {
                 ui.data_mut(|d| d.insert_temp(egui::Id::unique("anicraft_picker"), list));
@@ -745,6 +795,10 @@ impl Picker {
             })
             .map(|outer| outer.inner);
         let open = egui::Popup::is_id_open(ui.ctx(), list);
+        // Consume Escape that closed this popup so an enclosing dialog stays open.
+        if was_open && !open {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        }
         // Leave outside clicks free to focus their target. Return both host and Craft focus after a key closes the list.
         if inner.is_some() && !open && !ui.input(|i| i.pointer.any_click()) {
             response.request_focus();
@@ -784,20 +838,16 @@ fn submenu(ui: &mut Ui, label: WidgetText, body: impl FnOnce(&mut Ui)) -> Respon
     let (id, rect) = ui.allocate_space(size);
     let backdrop = ui.painter().add(egui::Shape::Noop);
     let focused = ui.memory(|m| m.has_focus(id));
-    let keyed = focused && (ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) || super::key_activated(ui.ctx()));
     let access_clicked = super::accesskit_clicked(ui.ctx(), id);
     let output = item().id(id).show_at(ui, rect);
     let mut response = output.response;
+    let keyed = focused && response.enabled() && (take_activate(ui, &[egui::Key::Enter, egui::Key::Space]) || super::key_activated(ui.ctx()));
     // MenuItem::submenu removes its click and reports keyboard/screen-reader requests via
     // `opens_submenu`; forward those (not hover) to egui's SubMenu, which opens and focuses its first row.
     let non_pointer_open = output.opens_submenu && !response.hovered() && !response.clicked_by(egui::PointerButton::Primary);
     if response.enabled() && (keyed || access_clicked || non_pointer_open) {
         if keyed {
             super::clear_key_activated(ui.ctx());
-            ui.input_mut(|i| {
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
-            });
         }
         if !focused {
             response.request_focus();
@@ -2939,5 +2989,85 @@ mod tests {
         assert_eq!(expected, 12.0);
         assert!((hint_size.expect("hint text painted") - expected).abs() < 1e-3, "hint size: {hint_size:?}");
         assert!((msg_size.expect("message text painted") - expected).abs() < 1e-3, "message size: {msg_size:?}");
+    }
+
+    /// Inside an open egui popup, horizontal Craft actions and choices activate on non-repeat
+    /// Enter (even while Craft treats egui popups as foreign), and vertical menu rows ignore
+    /// auto-repeated Enter/Space and consume Enter on activation so an enclosing dialog is not
+    /// also submitted.
+    #[test]
+    fn popup_horizontal_action_activates_on_non_repeat_enter_and_menu_row_ignores_repeat() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let popup_id = egui::Id::unique("test_popup_enter_actions");
+        egui::Popup::open_id(&ctx, popup_id);
+
+        let run = |events: Vec<egui::Event>| {
+            let mut ids = (egui::Id::NULL, egui::Id::NULL, egui::Id::NULL);
+            let mut clicks = (false, false, false);
+            let mut leaked_enter = false;
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let anchor = ui.action("Anchor");
+                egui::Popup::menu(&anchor).id(popup_id).close_behavior(egui::PopupCloseBehavior::IgnoreClicks).show(|ui| {
+                    ui.horizontal(|ui| {
+                        let a = ui.add(Action::new("Apply"));
+                        ids.0 = a.id;
+                        clicks.0 = a.clicked();
+                        let c = ui.add(Action::choice(false, "Mode"));
+                        ids.1 = c.id;
+                        clicks.1 = c.clicked();
+                    });
+                    let r = ui.add(Action::new("Row"));
+                    ids.2 = r.id;
+                    clicks.2 = r.clicked();
+                });
+                leaked_enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            });
+            out.textures_delta.clear();
+            (ids, clicks, leaked_enter)
+        };
+        let key_tap = |key| {
+            vec![
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        let key_repeat = |key| vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE }];
+
+        let _ = run(vec![]);
+        let ((horiz_id, choice_id, row_id), _, _) = run(vec![]);
+        assert!(egui::Popup::is_id_open(&ctx, popup_id));
+
+        // Focused horizontal Action inside an open egui popup: ignores repeat Enter, activates on non-repeat Enter.
+        ctx.memory_mut(|m| m.request_focus(horiz_id));
+        let _ = run(vec![]);
+        let (_, (c, _, _), _) = run(key_repeat(egui::Key::Enter));
+        assert!(!c, "repeat Enter must not activate horizontal Action in popup");
+        let (_, (c, _, _), leaked_enter) = run(key_tap(egui::Key::Enter));
+        assert!(c, "non-repeat Enter activates focused horizontal Action in popup");
+        assert!(!leaked_enter, "horizontal Action consumed Enter");
+
+        // Focused horizontal choice (ToggleButton) inside an open egui popup activates on non-repeat Enter.
+        ctx.memory_mut(|m| m.request_focus(choice_id));
+        let _ = run(vec![]);
+        let (_, (_, c, _), _) = run(key_repeat(egui::Key::Enter));
+        assert!(!c, "repeat Enter must not activate horizontal choice in popup");
+        let (_, (_, c, _), leaked_enter) = run(key_tap(egui::Key::Enter));
+        assert!(c, "non-repeat Enter activates focused horizontal choice in popup");
+        assert!(!leaked_enter, "horizontal choice consumed Enter");
+
+        // Focused vertical menu row ignores repeat Enter/Space, activates on non-repeat Enter and consumes it.
+        ctx.memory_mut(|m| m.request_focus(row_id));
+        let _ = run(vec![]);
+        let (_, (_, _, c1), _) = run(key_repeat(egui::Key::Enter));
+        let (_, (_, _, c2), _) = run(key_repeat(egui::Key::Space));
+        assert!(!c1 && !c2, "repeat Enter/Space must not activate menu row");
+        let (_, (_, _, c), leaked_enter) = run(key_tap(egui::Key::Enter));
+        assert!(c, "non-repeat Enter activates focused menu row");
+        assert!(!leaked_enter, "menu row consumed Enter so enclosing dialog is not submitted");
     }
 }

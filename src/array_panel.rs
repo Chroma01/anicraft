@@ -635,7 +635,7 @@ pub(crate) fn history_command(app: &mut App, redo: bool) -> Option<Value> {
 
 pub(crate) fn history_shortcut(app: &mut App, ctx: &egui::Context) -> bool {
     if !app.s.array_preview_active() || focused_text(ctx).is_some() || app.modal_open()
-        || app.palette.is_some() || egui::Popup::is_any_open(ctx)
+        || app.palette.is_some() || crate::interface::any_popup_open(ctx)
     {
         return false;
     }
@@ -1240,7 +1240,7 @@ pub(crate) fn escape(app: &mut App, ctx: &egui::Context) {
         || app.modal_open()
         || app.palette.is_some()
         || app.dock_view.drag.is_some()
-        || egui::Popup::is_any_open(ctx)
+        || crate::interface::any_popup_open(ctx)
     {
         return;
     }
@@ -1507,7 +1507,7 @@ pub(crate) fn wheel_steps(ui: &Ui, id: Id, target: Option<Id>) -> Option<i32> {
     const POINTS_PER_STEP: f32 = 40.0;
     const MAX_POINTS_PER_PASS: f32 = 8.0 * POINTS_PER_STEP;
     let frame = ui.ctx().cumulative_frame_nr();
-    let target = target.filter(|_| !egui::Popup::is_any_open(ui.ctx()) && focused_text(ui.ctx()).is_none()
+    let target = target.filter(|_| !crate::interface::any_popup_open(ui.ctx()) && focused_text(ui.ctx()).is_none()
         && !ui.input(|i| i.pointer.any_down()));
     // Motion counts only toward the frame it was kept in, or the very next one: a discarded pass
     // re-runs the same frame number. A control hidden in between (its section collapsed, the panel

@@ -281,7 +281,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
         });
     crate::a11y::name_title_bar(&shown, &title);
-    if !running {
+    if !running && !crate::interface::any_popup_open(ctx) {
         let (esc, enter) =
             ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::Escape), i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)));
         close |= esc;

@@ -725,25 +725,28 @@ pub(crate) fn scale_grid_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_en
         let Some(g) = grid else { return };
         let limit = anicraft_engine::doc::MAX_GRID_COORD;
         let (mut l, mut r, mut t, mut b) = (g.left, g.right, g.top, g.bottom);
-        let mut changed = None;
+        let mut changed: Option<(&'static str, f32, egui::Response)> = None;
+        let mut pick = |key: &'static str, v: f32, r: egui::Response| {
+            if crate::interface::escaped(&r) || (r.changed() && changed.as_ref().is_none_or(|(_, _, prev)| !crate::interface::escaped(prev))) {
+                changed = Some((key, v, r));
+            }
+        };
         row(ui, tr!("Guides x"), |ui| {
-            if ui.add(crate::interface::Number::new(&mut l).range(-limit..=g.right).speed(0.5).max_decimals(1).name(tr!("Left 9-slice guide"))).changed() {
-                changed = Some(("left", l));
-            }
-            if ui.add(crate::interface::Number::new(&mut r).range(g.left..=limit).speed(0.5).max_decimals(1).name(tr!("Right 9-slice guide"))).changed() {
-                changed = Some(("right", r));
-            }
+            let resp = ui.add(crate::interface::Number::new(&mut l).range(-limit..=g.right).speed(0.5).max_decimals(1).name(tr!("Left 9-slice guide")));
+            pick("left", l, resp);
+            let resp = ui.add(crate::interface::Number::new(&mut r).range(g.left..=limit).speed(0.5).max_decimals(1).name(tr!("Right 9-slice guide")));
+            pick("right", r, resp);
         });
         row(ui, tr!("Guides y"), |ui| {
-            if ui.add(crate::interface::Number::new(&mut t).range(-limit..=g.bottom).speed(0.5).max_decimals(1).name(tr!("Top 9-slice guide"))).changed() {
-                changed = Some(("top", t));
-            }
-            if ui.add(crate::interface::Number::new(&mut b).range(g.top..=limit).speed(0.5).max_decimals(1).name(tr!("Bottom 9-slice guide"))).changed() {
-                changed = Some(("bottom", b));
-            }
+            let resp = ui.add(crate::interface::Number::new(&mut t).range(-limit..=g.bottom).speed(0.5).max_decimals(1).name(tr!("Top 9-slice guide")));
+            pick("top", t, resp);
+            let resp = ui.add(crate::interface::Number::new(&mut b).range(g.top..=limit).speed(0.5).max_decimals(1).name(tr!("Bottom 9-slice guide")));
+            pick("bottom", b, resp);
         });
-        if let Some((key, v)) = changed {
-            live(app, tr_noop!("Move 9-Slice Guide"), "symbol.set_scale_grid", json!({"symbol": id.0, key: v}));
+        if let Some((key, v, resp)) = changed {
+            transform_fields(app, &[&resp], tr_noop!("Move 9-Slice Guide"), |app| {
+                app.run("symbol.set_scale_grid", json!({"symbol": id.0, key: v}));
+            });
         }
     });
 }
@@ -1763,12 +1766,24 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                 align: paras.iter().any(|p| p.align != p0.align),
                 line_spacing: paras.iter().any(|p| p.line_spacing != p0.line_spacing),
             };
-            if let Some((label, p)) = text_style_rows(app, ui, &mut st, wrap, Some(&mx)) {
-                live(app, label, "text.edit", p);
+            if let Some(edit) = text_style_rows(app, ui, &mut st, wrap, Some(&mx)) {
+                if let Some(resp) = &edit.field {
+                    transform_fields(app, &[resp], edit.label, |app| {
+                        app.run("text.edit", edit.params);
+                    });
+                } else {
+                    live(app, edit.label, "text.edit", edit.params);
+                }
             }
             let mut extra = TextExtra { shift: sum.shift, underline: sum.underline, url: sum.url.clone(), indent: p0.indent, left_margin: p0.left_margin, right_margin: p0.right_margin, layout_mixed: paras.iter().any(|p| p.indent != p0.indent || p.left_margin != p0.left_margin || p.right_margin != p0.right_margin) };
-            if let Some((label, p)) = text_more_rows(ui, &mut extra) {
-                live(app, label, "text.edit", p);
+            if let Some(edit) = text_more_rows(ui, &mut extra) {
+                if let Some(resp) = &edit.field {
+                    transform_fields(app, &[resp], edit.label, |app| {
+                        app.run("text.edit", edit.params);
+                    });
+                } else {
+                    live(app, edit.label, "text.edit", edit.params);
+                }
             }
             row_prose(ui, tr!("Text"), |ui| {
                 if ui.action(tr!("Edit Text")).on_hover_text(tr!("Type on the stage (or double-click the text); select characters to style them on their own")).clicked() {
@@ -1857,7 +1872,11 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                 }
                 // Style, caps and joins (ADR 0046).
                 if let Some(edit) = line_style_rows(ui, ProfileRow::Selection, &st.style, m.style) {
-                    if edit.drag {
+                    if let Some(resp) = &edit.field {
+                        transform_fields(app, &[resp], edit.label, |app| {
+                            app.run("stroke.set_style", edit.params);
+                        });
+                    } else if edit.drag {
                         live(app, edit.label, "stroke.set_style", edit.params);
                     } else {
                         app.run("stroke.set_style", edit.params);
@@ -1971,9 +1990,10 @@ fn text_path_rows(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::El
     };
     let mut offset = on.offset;
     row(ui, tr!("Path"), |ui| {
-        if ui.add(crate::interface::Number::new(&mut offset).prefix(format!("{} ", tr!("Offset"))).suffix(" px").speed(0.5).range(-MAX_PATH_OFFSET..=MAX_PATH_OFFSET).max_decimals(1).name(tr!("Offset along the path"))).on_hover_text(tr!("Where the text sits along the path: its alignment decides whether it starts, is centred or ends there")).changed() {
-            live(app, tr_noop!("Text on Path"), "text.path", json!({"offset": offset}));
-        }
+        let r = ui.add(crate::interface::Number::new(&mut offset).prefix(format!("{} ", tr!("Offset"))).suffix(" px").speed(0.5).range(-MAX_PATH_OFFSET..=MAX_PATH_OFFSET).max_decimals(1).name(tr!("Offset along the path"))).on_hover_text(tr!("Where the text sits along the path: its alignment decides whether it starts, is centred or ends there"));
+        transform_fields(app, &[&r], tr_noop!("Text on Path"), |app| {
+            app.run("text.path", json!({"offset": offset}));
+        });
     });
     row_prose(ui, tr!("Side"), |ui| {
         let mut flip = on.flip;
@@ -2057,12 +2077,14 @@ fn text_field_rows(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
     });
     let (mut w, mut h) = (t.box_width, t.box_height);
     row(ui, tr!("Box"), |ui| {
-        if ui.add(crate::interface::Number::new(&mut w).prefix("W ").suffix(" px").speed(0.5).range(1.0..=100_000.0).max_decimals(1).name(tr!("Field width"))).changed() {
-            live(app, tr_noop!("Field size"), "text.field", json!({"width": w}));
-        }
-        if ui.add(crate::interface::Number::new(&mut h).prefix("H ").suffix(" px").speed(0.5).range(1.0..=100_000.0).max_decimals(1).name(tr!("Field height"))).changed() {
-            live(app, tr_noop!("Field size"), "text.field", json!({"height": h}));
-        }
+        let rw = ui.add(crate::interface::Number::new(&mut w).prefix("W ").suffix(" px").speed(0.5).range(1.0..=100_000.0).max_decimals(1).name(tr!("Field width")));
+        transform_fields(app, &[&rw], tr_noop!("Field size"), |app| {
+            app.run("text.field", json!({"width": w}));
+        });
+        let rh = ui.add(crate::interface::Number::new(&mut h).prefix("H ").suffix(" px").speed(0.5).range(1.0..=100_000.0).max_decimals(1).name(tr!("Field height")));
+        transform_fields(app, &[&rh], tr_noop!("Field size"), |app| {
+            app.run("text.field", json!({"height": h}));
+        });
     });
     ui.horizontal_wrapped(|ui| {
         // Animate's "Show border around text": a line round a filled box.
@@ -2080,9 +2102,10 @@ fn text_field_rows(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
     if kind == TextKind::Input {
         let mut max = f.max_chars;
         row(ui, tr!("Max characters"), |ui| {
-            if ui.add(crate::interface::Number::new(&mut max).speed(0.2).range(0..=anicraft_engine::doc::MAX_FIELD_CHARS as u32).name(tr!("Max characters"))).on_hover_text(tr!("Most characters a viewer may type (0: no limit)")).changed() {
-                live(app, tr_noop!("Max characters"), "text.field", json!({"max_chars": max}));
-            }
+            let r = ui.add(crate::interface::Number::new(&mut max).speed(0.2).range(0..=anicraft_engine::doc::MAX_FIELD_CHARS as u32).name(tr!("Max characters"))).on_hover_text(tr!("Most characters a viewer may type (0: no limit)"));
+            transform_fields(app, &[&r], tr_noop!("Max characters"), |app| {
+                app.run("text.field", json!({"max_chars": max}));
+            });
             if max == 0 {
                 ui.caption(text(Type::Caption, tr!("no limit")).color(T.text_faint));
             }
@@ -2564,10 +2587,14 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
         let rename = renaming.is_some();
         row_prose(ui, if rename { tr!("Rename") } else { tr!("Preset") }, |ui| {
             let r = ui.add(crate::interface::Input::new(buf).desired_width(120.0).hint_text(tr!("Name")).name(&of.name(tr!("Filter preset name"))));
-            if !craft::ui::runtime::focus::is_focused(ui.ctx(), r.id) && !crate::interface::edit_ended(&r) && buf.is_empty() {
+            if !craft::ui::runtime::focus::is_focused(ui.ctx(), r.id)
+                && !crate::interface::overlay_open(ui.ctx())
+                && !crate::interface::edit_ended(&r)
+                && buf.is_empty()
+            {
                 crate::interface::focus(&r);
             }
-            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let esc = !crate::interface::any_popup_open(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape));
             let ok = !buf.trim().is_empty();
             if ui.add_enabled(ok, crate::interface::Action::new(if rename { tr!("Rename") } else { tr!("Save") })).clicked() || (crate::interface::entered(&r) && ok) {
                 done = Some(true);
@@ -3061,11 +3088,26 @@ pub struct TextExtra {
     pub layout_mixed: bool,
 }
 
+/// One change from [`text_style_rows`] or [`text_more_rows`]: its undo label, `text.edit`
+/// params, and the number field that made or cancelled it so Escape can revert a live gesture.
+pub struct TextPropEdit {
+    pub label: &'static str,
+    pub params: Value,
+    pub field: Option<egui::Response>,
+}
+
+fn record_text_number(out: &mut Option<TextPropEdit>, label: &'static str, params: Value, r: egui::Response) {
+    let escaped = crate::interface::escaped(&r);
+    if escaped || (r.changed() && out.as_ref().and_then(|e| e.field.as_ref()).is_none_or(|prev| !crate::interface::escaped(prev))) {
+        *out = Some(TextPropEdit { label, params, field: Some(r) });
+    }
+}
+
 /// Baseline shift, underline, link, indent and margin rows. Returns the edit made, as params
 /// (one key per change), with an undo label.
-pub fn text_more_rows(ui: &mut egui::Ui, x: &mut TextExtra) -> Option<(&'static str, Value)> {
+pub fn text_more_rows(ui: &mut egui::Ui, x: &mut TextExtra) -> Option<TextPropEdit> {
     use anicraft_engine::doc::BaselineShift;
-    let mut out: Option<(&'static str, Value)> = None;
+    let mut out: Option<TextPropEdit> = None;
     row_prose(ui, tr!("Position"), |ui| {
         let label = |s: BaselineShift| match s {
             BaselineShift::Normal => tr!("Normal"),
@@ -3077,7 +3119,7 @@ pub fn text_more_rows(ui: &mut egui::Ui, x: &mut TextExtra) -> Option<(&'static 
             for s in BaselineShift::ALL {
                 if ui.choice(x.shift == Some(s), label(s)).clicked() {
                     x.shift = Some(s);
-                    out = Some((tr_noop!("Superscript and subscript"), json!({"shift": s.key()})));
+                    out = Some(TextPropEdit { label: tr_noop!("Superscript and subscript"), params: json!({"shift": s.key()}), field: None });
                 }
             }
         })
@@ -3087,7 +3129,7 @@ pub fn text_more_rows(ui: &mut egui::Ui, x: &mut TextExtra) -> Option<(&'static 
         let on = x.underline == Some(true);
         if ui.format_choice(on, text(Type::Body, "U").underline()).named(tr!("Underline")).on_hover_text(tr!("Underline")).clicked() {
             x.underline = Some(!on);
-            out = Some((tr_noop!("Underline"), json!({"underline": !on})));
+            out = Some(TextPropEdit { label: tr_noop!("Underline"), params: json!({"underline": !on}), field: None });
         }
         mixed_chars(ui, x.underline.is_none());
     });
@@ -3096,33 +3138,30 @@ pub fn text_more_rows(ui: &mut egui::Ui, x: &mut TextExtra) -> Option<(&'static 
         let r = ui.add(crate::interface::Input::new(&mut url).desired_width(170.0).mono().hint_text(if x.url.is_none() { tr!("mixed") } else { tr!("https://…") }).name(tr!("Link"))).on_hover_text(tr!("Where the characters link to in SVG and other exports; empty for no link"));
         if crate::interface::edit_ended(&r) && x.url.as_deref() != Some(url.trim()) {
             x.url = Some(url.trim().to_string());
-            out = Some((tr_noop!("Text link"), json!({"url": url.trim()})));
+            out = Some(TextPropEdit { label: tr_noop!("Text link"), params: json!({"url": url.trim()}), field: None });
         }
     });
     row(ui, tr!("Indent"), |ui| {
-        if ui.add(crate::interface::Number::new(&mut x.indent).suffix(" px").speed(0.5).range(-1000.0..=1000.0).max_decimals(1).name(tr!("First-line indent"))).on_hover_text(tr!("First-line indent")).changed() {
-            out = Some((tr_noop!("Indent"), json!({"indent": x.indent})));
-        }
+        let r = ui.add(crate::interface::Number::new(&mut x.indent).suffix(" px").speed(0.5).range(-1000.0..=1000.0).max_decimals(1).name(tr!("First-line indent"))).on_hover_text(tr!("First-line indent"));
+        record_text_number(&mut out, tr_noop!("Indent"), json!({"indent": x.indent}), r);
         mixed_chars(ui, x.layout_mixed);
     });
     row(ui, tr!("Margins"), |ui| {
-        if ui.add(crate::interface::Number::new(&mut x.left_margin).prefix(format!("{} ", tr!("Left"))).suffix(" px").speed(0.5).range(0.0..=1000.0).max_decimals(1).name(tr!("Left margin"))).changed() {
-            out = Some((tr_noop!("Margins"), json!({"left_margin": x.left_margin})));
-        }
-        if ui.add(crate::interface::Number::new(&mut x.right_margin).prefix(format!("{} ", tr!("Right"))).suffix(" px").speed(0.5).range(0.0..=1000.0).max_decimals(1).name(tr!("Right margin"))).changed() {
-            out = Some((tr_noop!("Margins"), json!({"right_margin": x.right_margin})));
-        }
+        let rl = ui.add(crate::interface::Number::new(&mut x.left_margin).prefix(format!("{} ", tr!("Left"))).suffix(" px").speed(0.5).range(0.0..=1000.0).max_decimals(1).name(tr!("Left margin")));
+        record_text_number(&mut out, tr_noop!("Margins"), json!({"left_margin": x.left_margin}), rl);
+        let rr = ui.add(crate::interface::Number::new(&mut x.right_margin).prefix(format!("{} ", tr!("Right"))).suffix(" px").speed(0.5).range(0.0..=1000.0).max_decimals(1).name(tr!("Right margin")));
+        record_text_number(&mut out, tr_noop!("Margins"), json!({"right_margin": x.right_margin}), rr);
     });
     out
 }
 
 /// Font, size, style, colour, alignment and spacing rows for text. Returns the edit made, as
 /// `text.edit` params (one key per change), with an undo label.
-pub fn text_style_rows(app: &mut App, ui: &mut egui::Ui, st: &mut anicraft_engine::cmds_text::TextStyle, width: Option<&mut Option<f32>>, mx: Option<&TextMixed>) -> Option<(&'static str, Value)> {
+pub fn text_style_rows(app: &mut App, ui: &mut egui::Ui, st: &mut anicraft_engine::cmds_text::TextStyle, width: Option<&mut Option<f32>>, mx: Option<&TextMixed>) -> Option<TextPropEdit> {
     use anicraft_engine::doc::TextAlign;
     let mx = mx.copied().unwrap_or_default();
     let families = app.font_families.get_or_insert_with(|| anicraft_engine::text::Fonts::get().families().to_vec()).clone();
-    let mut out: Option<(&'static str, Value)> = None;
+    let mut out: Option<TextPropEdit> = None;
     row_prose(ui, tr!("Font"), |ui| {
         let shown = if st.font.is_empty() { anicraft_engine::text::Fonts::get().resolve("").unwrap_or_default() } else { st.font.clone() };
         crate::interface::Picker::new("text_font").selected_text(shown.clone()).width(ui.available_width().min(220.0)).height(320.0).show_ui(ui, |ui| {
@@ -3132,7 +3171,7 @@ pub fn text_style_rows(app: &mut App, ui: &mut egui::Ui, st: &mut anicraft_engin
             for f in &families {
                 if ui.choice(*f == shown, f).clicked() {
                     st.font = f.clone();
-                    out = Some((tr_noop!("Font"), json!({"font": f})));
+                    out = Some(TextPropEdit { label: tr_noop!("Font"), params: json!({"font": f}), field: None });
                 }
             }
         })
@@ -3141,13 +3180,12 @@ pub fn text_style_rows(app: &mut App, ui: &mut egui::Ui, st: &mut anicraft_engin
         mixed_chars(ui, mx.font);
     });
     row(ui, tr!("Size"), |ui| {
-        if ui.add(crate::interface::Number::new(&mut st.size).suffix(" px").speed(0.25).range(1.0..=2000.0).max_decimals(1).name(tr!("Font size"))).changed() {
-            out = Some((tr_noop!("Font size"), json!({"size": st.size})));
-        }
+        let r = ui.add(crate::interface::Number::new(&mut st.size).suffix(" px").speed(0.25).range(1.0..=2000.0).max_decimals(1).name(tr!("Font size")));
+        record_text_number(&mut out, tr_noop!("Font size"), json!({"size": st.size}), r);
         let mut c = rgb(st.color);
         if crate::colour::button(ui, &mut c).named(tr!("Text colour")).on_hover_text(tr!("Text colour")).changed() {
             st.color = Rgba::hex(u32::from(c[0]) << 16 | u32::from(c[1]) << 8 | u32::from(c[2]));
-            out = Some((tr_noop!("Text colour"), json!({"color": hex(c)})));
+            out = Some(TextPropEdit { label: tr_noop!("Text colour"), params: json!({"color": hex(c)}), field: None });
         }
         mixed_chars(ui, mx.size || mx.color);
     });
@@ -3155,29 +3193,27 @@ pub fn text_style_rows(app: &mut App, ui: &mut egui::Ui, st: &mut anicraft_engin
         // The letters on the two buttons are the usual bold and italic marks.
         if ui.format_choice(st.bold, text(Type::Body, "B").strong()).named(tr!("Bold")).on_hover_text(tr!("Bold")).clicked() {
             st.bold = !st.bold;
-            out = Some((tr_noop!("Bold"), json!({"bold": st.bold})));
+            out = Some(TextPropEdit { label: tr_noop!("Bold"), params: json!({"bold": st.bold}), field: None });
         }
         if ui.format_choice(st.italic, text(Type::Body, "I").italics()).named(tr!("Italic")).on_hover_text(tr!("Italic")).clicked() {
             st.italic = !st.italic;
-            out = Some((tr_noop!("Italic"), json!({"italic": st.italic})));
+            out = Some(TextPropEdit { label: tr_noop!("Italic"), params: json!({"italic": st.italic}), field: None });
         }
         mixed_chars(ui, mx.bold || mx.italic);
         ui.rule();
         for (a, label, name, key) in [(TextAlign::Left, tr!("Left"), tr!("Align left"), "left"), (TextAlign::Center, tr!("Centre"), tr!("Align centre"), "center"), (TextAlign::Right, tr!("Right"), tr!("Align right"), "right")] {
             if ui.choice(st.align == a, label).named(name).on_hover_text(name).clicked() {
                 st.align = a;
-                out = Some((tr_noop!("Text alignment"), json!({"align": key})));
+                out = Some(TextPropEdit { label: tr_noop!("Text alignment"), params: json!({"align": key}), field: None });
             }
         }
         mixed_chars(ui, mx.align);
     });
     row(ui, tr!("Spacing"), |ui| {
-        if ui.add(crate::interface::Number::new(&mut st.letter_spacing).prefix(format!("{} ", tr!("Letters"))).suffix(" px").speed(0.1).range(-1000.0..=1000.0).max_decimals(1).name(tr!("Letter spacing"))).changed() {
-            out = Some((tr_noop!("Letter spacing"), json!({"letter_spacing": st.letter_spacing})));
-        }
-        if ui.add(crate::interface::Number::new(&mut st.line_spacing).prefix(format!("{} ", tr!("Lines"))).suffix(" px").speed(0.1).range(-1000.0..=1000.0).max_decimals(1).name(tr!("Line spacing"))).changed() {
-            out = Some((tr_noop!("Line spacing"), json!({"line_spacing": st.line_spacing})));
-        }
+        let rl = ui.add(crate::interface::Number::new(&mut st.letter_spacing).prefix(format!("{} ", tr!("Letters"))).suffix(" px").speed(0.1).range(-1000.0..=1000.0).max_decimals(1).name(tr!("Letter spacing")));
+        record_text_number(&mut out, tr_noop!("Letter spacing"), json!({"letter_spacing": st.letter_spacing}), rl);
+        let rn = ui.add(crate::interface::Number::new(&mut st.line_spacing).prefix(format!("{} ", tr!("Lines"))).suffix(" px").speed(0.1).range(-1000.0..=1000.0).max_decimals(1).name(tr!("Line spacing")));
+        record_text_number(&mut out, tr_noop!("Line spacing"), json!({"line_spacing": st.line_spacing}), rn);
         mixed_chars(ui, mx.letter_spacing || mx.line_spacing);
     });
     if let Some(width) = width {
@@ -3185,12 +3221,11 @@ pub fn text_style_rows(app: &mut App, ui: &mut egui::Ui, st: &mut anicraft_engin
             let mut wrap = width.is_some();
             if crate::theme::checkbox(ui, &mut wrap, tr!("Wrap")).on_hover_text(tr!("Wrap lines at a fixed width; off, each paragraph stays on one line")).changed() {
                 *width = wrap.then_some(300.0);
-                out = Some((tr_noop!("Text width"), json!({"width": *width})));
+                out = Some(TextPropEdit { label: tr_noop!("Text width"), params: json!({"width": *width}), field: None });
             }
-            if let Some(w) = width.as_mut()
-                && ui.add(crate::interface::Number::new(w).suffix(" px").speed(1.0).range(1.0..=100_000.0).max_decimals(0).name(tr!("Text width"))).changed()
-            {
-                out = Some((tr_noop!("Text width"), json!({"width": *w})));
+            if let Some(w) = width.as_mut() {
+                let r = ui.add(crate::interface::Number::new(w).suffix(" px").speed(1.0).range(1.0..=100_000.0).max_decimals(0).name(tr!("Text width")));
+                record_text_number(&mut out, tr_noop!("Text width"), json!({"width": *w}), r);
             }
         });
     }
@@ -3424,16 +3459,16 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
     let sp = bone.spring.unwrap_or(anicraft_engine::doc::armature::Spring { strength: 0.0, damping: 0.0 });
     let (mut strength, mut damping) = (sp.strength * 100.0, sp.damping * 100.0);
     row(ui, tr!("Spring"), |ui| {
-        let r = ui.add(crate::interface::Number::new(&mut strength).speed(0.5).range(0.0..=100.0).max_decimals(0).name(tr!("Spring strength")));
-        if r.on_hover_text(tr!("How stiff the bone's spring is, 0 to 100: 0 is no spring; a stiffer spring swings faster and lags less")).changed() {
-            live(app, tr_noop!("Bone Spring"), "bone.set_spring", json!({"bone": id.0, "strength": strength}));
-        }
+        let r = ui.add(crate::interface::Number::new(&mut strength).speed(0.5).range(0.0..=100.0).max_decimals(0).name(tr!("Spring strength"))).on_hover_text(tr!("How stiff the bone's spring is, 0 to 100: 0 is no spring; a stiffer spring swings faster and lags less"));
+        transform_fields(app, &[&r], tr_noop!("Bone Spring"), |app| {
+            app.run("bone.set_spring", json!({"bone": id.0, "strength": strength}));
+        });
     });
     row(ui, tr!("Damping"), |ui| {
-        let r = ui.add(crate::interface::Number::new(&mut damping).speed(0.5).range(0.0..=100.0).max_decimals(0).name(tr!("Spring damping")));
-        if r.on_hover_text(tr!("How quickly the spring's swing dies down, 0 to 100: 0 swings on, 100 absorbs it all")).changed() {
-            live(app, tr_noop!("Bone Spring"), "bone.set_spring", json!({"bone": id.0, "damping": damping}));
-        }
+        let r = ui.add(crate::interface::Number::new(&mut damping).speed(0.5).range(0.0..=100.0).max_decimals(0).name(tr!("Spring damping"))).on_hover_text(tr!("How quickly the spring's swing dies down, 0 to 100: 0 swings on, 100 absorbs it all"));
+        transform_fields(app, &[&r], tr_noop!("Bone Spring"), |app| {
+            app.run("bone.set_spring", json!({"bone": id.0, "damping": damping}));
+        });
     });
     let mut springs = layer.armature.as_ref().is_some_and(|a| !a.springs_off);
     row_prose(ui, tr!("Springs"), |ui| {
@@ -3511,11 +3546,11 @@ fn bind_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
     let binding = arm.and_then(|a| a.skin_of(id)).and_then(|k| k.points.get(point)).cloned().unwrap_or_default();
     let mut w = binding.weight(id) * 100.0;
     row(ui, tr!("Weight"), |ui| {
-        let r = ui.add(crate::interface::Number::new(&mut w).suffix(" %").speed(0.5).range(0.0..=100.0).max_decimals(1).name(tr!("Bone weight at the point")));
-        if r.on_hover_text(tr!("How much this bone moves the point, 0 to 100 %; the point's other bones share the rest")).changed() {
+        let r = ui.add(crate::interface::Number::new(&mut w).suffix(" %").speed(0.5).range(0.0..=100.0).max_decimals(1).name(tr!("Bone weight at the point"))).on_hover_text(tr!("How much this bone moves the point, 0 to 100 %; the point's other bones share the rest"));
+        transform_fields(app, &[&r], tr_noop!("Set Point Weight"), |app| {
             app.bind.point = Some(point);
-            live(app, tr_noop!("Set Point Weight"), "bone.set_weight", json!({"bone": id.0, "points": [point], "weight": w}));
-        }
+            app.run("bone.set_weight", json!({"bone": id.0, "points": [point], "weight": w}));
+        });
     });
     let name = |b: anicraft_engine::doc::BoneId| arm.and_then(|a| a.bone(b)).map(|x| x.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("#{}", b.0));
     // Names and numbers are data; the note for an unbound point is prose.
@@ -3532,14 +3567,15 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
         row(ui, tr!("Size"), |ui| {
             let a = ui.add(crate::interface::Number::new(&mut w).suffix(" px").range(1..=8192).name(tr!("Stage width")));
             let b = ui.add(crate::interface::Number::new(&mut h).suffix(" px").range(1..=8192).name(tr!("Stage height")));
-            if a.changed() || b.changed() {
-                live(app, tr_noop!("Stage size"), "doc.set_stage", json!({"width": w, "height": h}));
-            }
+            transform_fields(app, &[&a, &b], tr_noop!("Stage size"), |app| {
+                app.run("doc.set_stage", json!({"width": w, "height": h}));
+            });
         });
         row(ui, tr!("Frame rate"), |ui| {
-            if ui.add(crate::interface::Number::new(&mut fps).suffix(" fps").speed(0.1).range(1.0..=120.0).max_decimals(2).name(tr!("Frame rate"))).changed() {
-                live(app, tr_noop!("Frame rate"), "doc.set_stage", json!({"fps": fps}));
-            }
+            let r = ui.add(crate::interface::Number::new(&mut fps).suffix(" fps").speed(0.1).range(1.0..=120.0).max_decimals(2).name(tr!("Frame rate")));
+            transform_fields(app, &[&r], tr_noop!("Frame rate"), |app| {
+                app.run("doc.set_stage", json!({"fps": fps}));
+            });
         });
         let mut bg = rgb(st.background);
         row(ui, tr!("Stage"), |ui| {
@@ -3776,10 +3812,10 @@ fn volume_row(app: &mut App, ui: &mut egui::Ui, layer: &anicraft_engine::doc::La
     let (mut pct, mut muted) = (f64::from(layer.volume) * 100.0, layer.muted);
     let id = layer.id.0;
     row_prose(ui, tr!("Volume"), |ui| {
-        let r = with_type(ui, Type::Data, |ui| ui.add_enabled(!muted, crate::interface::Number::new(&mut pct).range(0.0..=100.0).speed(0.5).max_decimals(0).suffix(" %")));
-        if r.named(tr!("Layer volume")).on_hover_text(tr!("The volume of this layer's sounds, and of the sounds in the symbols on it")).changed() {
-            live(app, tr_noop!("Layer Volume"), "layer.set_volume", json!({"layer": id, "volume": (pct / 100.0).clamp(0.0, 1.0)}));
-        }
+        let r = with_type(ui, Type::Data, |ui| ui.add_enabled(!muted, crate::interface::Number::new(&mut pct).range(0.0..=100.0).speed(0.5).max_decimals(0).suffix(" %"))).named(tr!("Layer volume")).on_hover_text(tr!("The volume of this layer's sounds, and of the sounds in the symbols on it"));
+        transform_fields(app, &[&r], tr_noop!("Layer Volume"), |app| {
+            app.run("layer.set_volume", json!({"layer": id, "volume": (pct / 100.0).clamp(0.0, 1.0)}));
+        });
         if crate::theme::checkbox(ui, &mut muted, tr!("Mute")).on_hover_text(tr!("Silence this layer's sounds while you work and in every export")).named(tr!("Mute layer")).changed() {
             app.run("layer.set_volume", json!({"layer": id, "muted": muted}));
         }
@@ -3837,10 +3873,10 @@ fn sound_rows(app: &mut App, ui: &mut egui::Ui, current: Option<anicraft_engine:
         .set_name(tr!("Repeat or loop"));
         if !f.looping {
             let mut n = f.repeat;
-            let r = with_type(ui, Type::Data, |ui| ui.add(crate::interface::Number::new(&mut n).range(1..=anicraft_engine::doc::sound::MAX_REPEAT).suffix(" ×")));
-            if r.named(tr!("Times it plays")).on_hover_text(tr!("Times it plays in a row")).changed() {
-                live(app, tr_noop!("Sound repeat"), "sound.set", json!({"repeat": n}));
-            }
+            let r = with_type(ui, Type::Data, |ui| ui.add(crate::interface::Number::new(&mut n).range(1..=anicraft_engine::doc::sound::MAX_REPEAT).suffix(" ×"))).named(tr!("Times it plays")).on_hover_text(tr!("Times it plays in a row"));
+            transform_fields(app, &[&r], tr_noop!("Sound repeat"), |app| {
+                app.run("sound.set", json!({"repeat": n}));
+            });
         }
     });
     // The effect, as Animate's Effect menu, with the envelope editor beside it (ADR 0039).
@@ -4285,6 +4321,7 @@ struct LineEdit {
     label: &'static str,
     params: Value,
     drag: bool,
+    field: Option<egui::Response>,
 }
 
 /// The rows under Stroke that shape the line, as in Animate's Properties: Style (solid, dashed,
@@ -4304,7 +4341,7 @@ fn line_style_rows(ui: &mut egui::Ui, which: ProfileRow, st: &anicraft_engine::d
                     ui.choice(on, crate::i18n::t(k.label())).clicked()
                 });
                 if r.inner && !on {
-                    edit = Some(LineEdit { label: tr_noop!("Stroke style"), params: json!({"style": k.key()}), drag: false });
+                    edit = Some(LineEdit { label: tr_noop!("Stroke style"), params: json!({"style": k.key()}), drag: false, field: None });
                 }
             }
         })
@@ -4318,28 +4355,33 @@ fn line_style_rows(ui: &mut egui::Ui, which: ProfileRow, st: &anicraft_engine::d
         Some(Dash::Dashed { lengths, .. }) => {
             let mut v = lengths.to_vec();
             row(ui, tr!("Dash"), |ui| {
-                let mut changed = false;
+                let mut field: Option<egui::Response> = None;
                 for (i, name, hint) in [(0usize, tr!("Dash length"), tr!("Length of each dash")), (1, tr!("Gap length"), tr!("Length of each gap"))] {
                     if let Some(x) = v.get_mut(i) {
-                        let r = ui.add(crate::interface::Number::new(x).suffix(" px").speed(0.1).range(0.0..=1000.0).max_decimals(1).name(name));
-                        changed |= r.on_hover_text(hint).changed();
+                        let r = ui.add(crate::interface::Number::new(x).suffix(" px").speed(0.1).range(0.0..=1000.0).max_decimals(1).name(name)).on_hover_text(hint);
+                        if crate::interface::escaped(&r) || (r.changed() && field.as_ref().is_none_or(|prev| !crate::interface::escaped(prev))) {
+                            field = Some(r);
+                        }
                     }
                 }
                 if lengths.len() > 2 {
                     ui.caption(text(Type::Caption, trn!("+{n} more", "+{n} more", lengths.len() - 2))).on_hover_text(tr!("This pattern has more dashes and gaps than these two; they stay as they are"));
                 }
                 // Without any gap the line would be solid: that is the Style menu's job.
-                if changed && v.iter().skip(1).step_by(2).sum::<f32>() > 0.0 {
-                    edit = Some(LineEdit { label: tr_noop!("Dash length"), params: json!({"dash": v}), drag: true });
+                // Escape still reaches the gesture so a live drag reverts even when gap hit 0.
+                if let Some(resp) = field
+                    && (crate::interface::escaped(&resp) || v.iter().skip(1).step_by(2).sum::<f32>() > 0.0)
+                {
+                    edit = Some(LineEdit { label: tr_noop!("Dash length"), params: json!({"dash": v}), drag: true, field: Some(resp) });
                 }
             });
         }
         Some(Dash::Dotted { spacing }) => {
             let mut sp = *spacing;
             row(ui, tr!("Spacing"), |ui| {
-                let r = ui.add(crate::interface::Number::new(&mut sp).suffix(" px").speed(0.1).range(0.0..=1000.0).max_decimals(1).name(tr!("Dot spacing")));
-                if r.on_hover_text(tr!("Space between the dots")).changed() {
-                    edit = Some(LineEdit { label: tr_noop!("Dot spacing"), params: json!({"dot_spacing": sp}), drag: true });
+                let r = ui.add(crate::interface::Number::new(&mut sp).suffix(" px").speed(0.1).range(0.0..=1000.0).max_decimals(1).name(tr!("Dot spacing"))).on_hover_text(tr!("Space between the dots"));
+                if crate::interface::escaped(&r) || r.changed() {
+                    edit = Some(LineEdit { label: tr_noop!("Dot spacing"), params: json!({"dot_spacing": sp}), drag: true, field: Some(r) });
                 }
             });
         }
@@ -4349,7 +4391,7 @@ fn line_style_rows(ui: &mut egui::Ui, which: ProfileRow, st: &anicraft_engine::d
         crate::interface::Picker::new((which, "line_cap")).width(crate::theme::fit(ui, 110.0)).selected_text(crate::i18n::t(st.cap.label())).show_ui(ui, |ui| {
             for c in Cap::ALL {
                 if ui.choice(c == st.cap, crate::i18n::t(c.label())).clicked() && c != st.cap {
-                    edit = Some(LineEdit { label: tr_noop!("Stroke cap"), params: json!({"cap": c.key()}), drag: false });
+                    edit = Some(LineEdit { label: tr_noop!("Stroke cap"), params: json!({"cap": c.key()}), drag: false, field: None });
                 }
             }
         })
@@ -4364,7 +4406,7 @@ fn line_style_rows(ui: &mut egui::Ui, which: ProfileRow, st: &anicraft_engine::d
         crate::interface::Picker::new((which, "line_join")).width(crate::theme::fit(ui, 110.0)).selected_text(crate::i18n::t(st.join.label())).show_ui(ui, |ui| {
             for j in Join::ALL {
                 if ui.choice(j == st.join, crate::i18n::t(j.label())).clicked() && j != st.join {
-                    edit = Some(LineEdit { label: tr_noop!("Stroke join"), params: json!({"join": j.key()}), drag: false });
+                    edit = Some(LineEdit { label: tr_noop!("Stroke join"), params: json!({"join": j.key()}), drag: false, field: None });
                 }
             }
         })
@@ -4375,9 +4417,9 @@ fn line_style_rows(ui: &mut egui::Ui, which: ProfileRow, st: &anicraft_engine::d
     if st.join == Join::Miter {
         let mut m = st.miter_limit;
         row(ui, tr!("Miter"), |ui| {
-            let r = ui.add(crate::interface::Number::new(&mut m).speed(0.05).range(1.0..=100.0).max_decimals(1).name(tr!("Miter limit")));
-            if r.on_hover_text(tr!("Corners sharper than this are bevelled: how far a point may reach, in stroke widths")).changed() {
-                edit = Some(LineEdit { label: tr_noop!("Miter limit"), params: json!({"miter": m}), drag: true });
+            let r = ui.add(crate::interface::Number::new(&mut m).speed(0.05).range(1.0..=100.0).max_decimals(1).name(tr!("Miter limit"))).on_hover_text(tr!("Corners sharper than this are bevelled: how far a point may reach, in stroke widths"));
+            if crate::interface::escaped(&r) || r.changed() {
+                edit = Some(LineEdit { label: tr_noop!("Miter limit"), params: json!({"miter": m}), drag: true, field: Some(r) });
             }
         });
     }

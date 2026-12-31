@@ -290,7 +290,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             if ui.action(tr!("OK")).clicked() {
                 submit = true;
             }
-            if ui.action(tr!("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+            if ui.action(tr!("Cancel")).clicked() || (!crate::interface::any_popup_open(ctx) && ui.input(|i| i.key_pressed(Key::Escape))) {
                 cancel = true;
             }
         });

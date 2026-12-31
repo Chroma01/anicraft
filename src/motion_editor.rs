@@ -366,17 +366,29 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }),
             None => with_type(&mut cell, Type::Data, |ui| ui.add_sized(vec2(field.width(), field.height()), crate::interface::Number::new(&mut v).speed(speed).range(range).max_decimals(1).suffix(suffix).name(label))),
         };
+        let is_number = p.filter().map(|f| f.param).is_none_or(|q| !q.is_stepped());
         if p.is_stepped() {
             v = v.round();
         }
-        if r.changed() && (!p.is_stepped() || (v - now_of(p)).abs() > 0.5) {
-            app.me_prop = p;
-            app.s.begin_gesture(tr_noop!("Property keyframe"));
-            app.run("motion.set_key", json!({"property": p.key(), "frame": app.s.frame, "value": v}));
-        }
-        // A switch is one click: its undo step ends with it.
-        if r.drag_stopped() || (r.changed() && p.is_stepped() && !r.dragged()) {
-            app.s.end_gesture();
+        if is_number {
+            crate::panels::transform_fields(app, &[&r], tr_noop!("Property keyframe"), |app| {
+                app.me_prop = p;
+                app.run("motion.set_key", json!({"property": p.key(), "frame": app.s.frame, "value": v}));
+            });
+            if r.drag_stopped() && app.s.in_gesture() {
+                app.s.end_gesture();
+                app.live_gesture = None;
+            }
+        } else {
+            if r.changed() && (!p.is_stepped() || (v - now_of(p)).abs() > 0.5) {
+                app.me_prop = p;
+                app.s.begin_gesture(tr_noop!("Property keyframe"));
+                app.run("motion.set_key", json!({"property": p.key(), "frame": app.s.frame, "value": v}));
+            }
+            // A switch is one click: its undo step ends with it.
+            if r.drag_stopped() || (r.changed() && p.is_stepped() && !r.dragged()) {
+                app.s.end_gesture();
+            }
         }
         // Key toggle: a filled diamond where this property has a key at the playhead.
         let keyed = track.is_some_and(|t| t.key_at(offset).is_some());
@@ -1171,5 +1183,71 @@ mod tests {
         // Handles of a flat segment measure against a share of the view instead of zero.
         assert_eq!(handle_span(5.0, 5.0, 0.0, 100.0), 25.0);
         assert_eq!(handle_span(0.0, 40.0, 0.0, 100.0), 40.0);
+    }
+
+    /// Scrubbing a Motion Editor property number on an unkeyed frame and pressing Escape reverts
+    /// the live motion keyframe and leaves zero undo steps.
+    #[test]
+    fn escape_on_motion_property_field_reverts_keyframe_and_leaves_no_undo_step() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), None);
+        app.run("draw.rect", json!({"x": 40, "y": 40, "w": 60, "h": 40}));
+        app.run("modify.convert_to_symbol", json!({"name": "Mover", "kind": "movie_clip"}));
+        app.run("timeline.goto", json!({"frame": 10}));
+        app.run("timeline.insert_frame", json!({}));
+        app.run("timeline.goto", json!({"frame": 0}));
+        app.run("timeline.create_motion_tween", json!({}));
+        app.run("timeline.goto", json!({"frame": 5}));
+
+        let x_keys = |app: &App| {
+            app.s
+                .active_layer()
+                .and_then(|l| l.keyframe_at(5))
+                .and_then(|k| k.motion.as_ref())
+                .and_then(|m| m.track(Property::X))
+                .map(|t| t.keys.len())
+                .unwrap_or(0)
+        };
+        assert_eq!(x_keys(&app), 0, "frame 5 starts unkeyed");
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0));
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                show(app, ui);
+            });
+            out.textures_delta.clear();
+            app.finish_live_gesture(&ctx);
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = draw(&mut app, vec![]);
+        }
+        let b = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("X"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("X number field in Motion Editor");
+        let center = pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+
+        let undo0 = app.s.history().undo_len();
+        draw(&mut app, vec![egui::Event::PointerMoved(center), press(center, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(center + vec2(30.0, 0.0))]);
+        draw(&mut app, vec![egui::Event::PointerMoved(center + vec2(60.0, 0.0))]);
+        assert!(x_keys(&app) > 0, "dragging X keyed frame 5 live");
+        assert!(app.s.in_gesture(), "drag opened a live gesture");
+
+        draw(&mut app, vec![
+            egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        draw(&mut app, vec![press(center + vec2(60.0, 0.0), false)]);
+        draw(&mut app, vec![]);
+        assert_eq!(x_keys(&app), 0, "Escape removed the live motion keyframe");
+        assert!(!app.s.in_gesture(), "Escape ended the live gesture");
+        assert_eq!(app.s.history().undo_len(), undo0, "Escape left zero undo steps");
     }
 }

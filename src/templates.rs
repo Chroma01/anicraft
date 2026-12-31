@@ -294,7 +294,7 @@ pub fn save_window(app: &mut App, ctx: &egui::Context) {
                 if ui.add_enabled(target.is_ok(), crate::interface::Action::new(tr!("Save Template"))).clicked() {
                     submit = true;
                 }
-                if ui.action(tr!("Cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if ui.action(tr!("Cancel")).clicked() || (!crate::interface::any_popup_open(ctx) && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
                     cancel = true;
                 }
             });

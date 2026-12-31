@@ -155,12 +155,16 @@ pub fn popup_for(ui: &egui::Ui, anchor: &Response, popup: Id, paint: Option<&Pai
     if anchor.clicked() {
         crate::colour::new_session(ui.ctx());
     }
+    let was_open = egui::Popup::is_id_open(ui.ctx(), popup);
     let mut edit = None;
     // A click on the stage while this is open picks a colour there (the picker's eyedropper).
     let shown = egui::Popup::menu(anchor).id(popup).close_behavior(crate::colour::close_behavior(ui.ctx())).show(|ui| {
         crate::colour::name_popup(ui, tr!("Fill colour picker"));
         edit = fill_picker(ui, popup, paint, bitmaps);
     });
+    if was_open && !egui::Popup::is_id_open(ui.ctx(), popup) {
+        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    }
     // A tap that reached the stage and closed the popup in one frame still picks, as the stroke's
     // picker does (`crate::colour::popup_for`). Only a solid fill shows the picker that takes it.
     if shown.is_none()
