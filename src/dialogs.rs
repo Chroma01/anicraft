@@ -1444,4 +1444,72 @@ mod tests {
         assert!(!crate::interface::overlay_open(&ctx), "Escape closed EditMenu");
         assert!(egui::Popup::is_any_open(&ctx), "Escape on EditMenu kept the font picker open");
     }
+
+    #[test]
+    fn font_picker_shift_tab_and_tab_leave_filter_input() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let families = vec!["Alpha Sans".to_string(), "Beta Mono".to_string()];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 600.0));
+        let run = |events: Vec<egui::Event>| {
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let _ = font_picker(ui, "test_font_picker_tab", "Interface font", &FontChoice::Bundled, Some(&families), "Inter");
+            });
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.expect("a11y tree")
+        };
+        let center_of = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+            let b = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| !n.is_hidden() && n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing {label:?}"));
+            egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+        let node_id = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, n)| !n.is_hidden() && n.label() == Some(label))
+                .map(|(id, _)| *id)
+                .unwrap_or_else(|| panic!("missing {label:?}"))
+        };
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let key_tap = |key, modifiers| {
+            vec![
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+            ]
+        };
+
+        let tree = run(vec![]);
+        let picker_pt = center_of(&tree, "Interface font");
+        let _ = run(vec![egui::Event::PointerMoved(picker_pt), press(picker_pt, true)]);
+        let _ = run(vec![press(picker_pt, false)]);
+        let tree = run(vec![]);
+        let default_id = node_id(&tree, "Default (bundled: Inter)");
+        let alpha_id = node_id(&tree, "Alpha Sans");
+        let filter_pt = center_of(&tree, "Filter fonts");
+
+        // Focus Filter fonts, press Shift+Tab -> leaves field onto Default (bundled: Inter).
+        let _ = run(vec![egui::Event::PointerMoved(filter_pt), press(filter_pt, true)]);
+        let _ = run(vec![press(filter_pt, false)]);
+        let _ = run(vec![]);
+        assert!(ctx.text_edit_focused(), "Filter fonts is focused");
+        let _ = run(key_tap(Key::Tab, egui::Modifiers::SHIFT));
+        let tree = run(vec![]);
+        assert_eq!(tree.focus, default_id, "Shift+Tab moved focus from Filter fonts to Default (bundled: Inter)");
+
+        // Refocus Filter fonts, press Tab -> leaves field onto Alpha Sans.
+        let _ = run(vec![egui::Event::PointerMoved(filter_pt), press(filter_pt, true)]);
+        let _ = run(vec![press(filter_pt, false)]);
+        let _ = run(vec![]);
+        assert!(ctx.text_edit_focused(), "Filter fonts refocused");
+        let _ = run(key_tap(Key::Tab, egui::Modifiers::NONE));
+        let tree = run(vec![]);
+        assert_eq!(tree.focus, alpha_id, "Tab moved focus from Filter fonts to Alpha Sans");
+    }
 }

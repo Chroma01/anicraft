@@ -30,6 +30,9 @@ pub struct StyleSnapshot {
     pub runs: Vec<TextRun>,
     pub paras: Vec<ParagraphStyle>,
     pub pending: Option<CharStyle>,
+    /// Bridges the opening pass of a field's Craft `EditMenu` (which takes focus before
+    /// `overlay::top` rotates) and its closing pass (before `end_pass` restores focus).
+    pub menu_grace: bool,
 }
 
 impl TextEditing {
@@ -196,11 +199,29 @@ fn refocus_stage_text(ctx: &egui::Context, te: &mut TextEditing) {
     te.focus = true;
 }
 
+/// Keeps `te.style_snapshot` aligned with the active Properties number gesture: drops it once a
+/// discrete commit (such as an ArrowUp step or drag release) completes or once focus has left the
+/// field outside an open/closing Craft overlay (such as the field's `EditMenu`).
+fn settle_style_snapshot(ctx: &egui::Context, te: &mut TextEditing, active: Option<egui::Id>, committed: bool) {
+    if committed {
+        te.style_snapshot = None;
+        return;
+    }
+    let Some(snap) = te.style_snapshot.as_mut() else { return };
+    if active == Some(snap.field_id) || crate::interface::overlay_open(ctx) {
+        snap.menu_grace = true;
+    } else if snap.menu_grace {
+        snap.menu_grace = false;
+    } else {
+        te.style_snapshot = None;
+    }
+}
+
 /// Applies the editor's runs to the block on the stage (one undo step) when it exists, so the
 /// change shows there now.
-fn push(app: &mut App, ctx: &egui::Context, label: &'static str, field: Option<&egui::Response>) {
+fn push(app: &mut App, ctx: &egui::Context, label: &'static str, field: Option<&egui::Response>, refocus: bool) {
     let Some(te) = app.text_edit.as_mut() else { return };
-    if field.is_none_or(|r| !crate::interface::holds_focus(r) && !r.dragged()) {
+    if field.is_none() && refocus {
         refocus_stage_text(ctx, te);
     }
     let Some(id) = te.element else { return };
@@ -264,9 +285,7 @@ pub fn selection_rows(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let Some(edit) = r.inner else {
         if let Some(te) = app.text_edit.as_mut() {
-            if te.style_snapshot.as_ref().is_some_and(|s| numbers.active != Some(s.field_id)) {
-                te.style_snapshot = None;
-            }
+            settle_style_snapshot(&ctx, te, numbers.active, numbers.committed);
             if numbers.finished {
                 refocus_stage_text(&ctx, te);
             }
@@ -298,6 +317,7 @@ pub fn selection_rows(app: &mut App, ui: &mut egui::Ui) {
                     runs: te.runs.clone(),
                     paras: te.paras.clone(),
                     pending: te.pending.clone(),
+                    menu_grace: true,
                 });
             }
         } else {
@@ -306,11 +326,10 @@ pub fn selection_rows(app: &mut App, ui: &mut egui::Ui) {
         te.restyle(&cp);
         te.repara(&pp);
     }
-    push(app, &ctx, edit.label, edit.field.as_ref());
+    let committed = numbers.committed || (edit.field.is_some() && crate::interface::number_committed(&ctx));
+    push(app, &ctx, edit.label, edit.field.as_ref(), !numbers.keep_focus);
     if let Some(te) = app.text_edit.as_mut() {
-        if te.style_snapshot.as_ref().is_some_and(|s| numbers.active != Some(s.field_id)) {
-            te.style_snapshot = None;
-        }
+        settle_style_snapshot(&ctx, te, numbers.active, committed);
         if numbers.finished {
             refocus_stage_text(&ctx, te);
         }
@@ -615,5 +634,171 @@ mod tests {
         );
         assert_eq!(app.tool, crate::app::Tool::Select, "typing 'b' after Size drag must not switch to Brush");
         assert_eq!(app.text_edit.as_ref().expect("text edit still open").text, "Hellob", "'b' was typed into stage text");
+    }
+
+    #[test]
+    fn escape_after_size_context_menu_preserves_uncommitted_text_and_styles() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some("unused.png".into()));
+        app.run("text.create", json!({"text": "Hello", "x": 80, "y": 80, "size": 24.0}));
+        let id = app.s.selected_elements()[0].1.id;
+        let block = text_block(&app);
+        let undo_before = app.s.history().undo_len();
+
+        let mut te = TextEditing::new(egui::pos2(80.0, 80.0), Some(id), Some(&block), &app.s.text_style);
+        te.text = "Hello world".into();
+        te.sync();
+        te.sel = (6, 11);
+        app.text_edit = Some(te);
+
+        run_app_frame(&ctx, &mut app, vec![]);
+        let nodes = run_app_frame(&ctx, &mut app, vec![]);
+        let size_pt = node_center(&nodes, "Font size");
+        let secondary = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Secondary,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // Focus Size and type "48" live.
+        run_app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(size_pt), primary(size_pt, true)]);
+        run_app_frame(&ctx, &mut app, vec![primary(size_pt, false)]);
+        run_app_frame(&ctx, &mut app, vec![]);
+        run_app_frame(&ctx, &mut app, vec![egui::Event::Text("48".into())]);
+        run_app_frame(&ctx, &mut app, vec![]);
+        assert!((app.text_edit.as_ref().unwrap().summary().size.unwrap() - 48.0).abs() < 1e-3, "typed 48 live");
+        assert!(app.s.in_gesture(), "Size edit holds live document gesture open");
+
+        // Right-click Size to open its Craft EditMenu overlay.
+        run_app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(size_pt), secondary(size_pt, true)]);
+        run_app_frame(&ctx, &mut app, vec![secondary(size_pt, false)]);
+        run_app_frame(&ctx, &mut app, vec![]);
+        assert!(crate::interface::overlay_open(&ctx), "Size EditMenu opened");
+
+        // First Escape closes EditMenu and returns focus to Size; snapshot stays alive across close.
+        run_app_frame(&ctx, &mut app, key_tap(egui::Key::Escape));
+        run_app_frame(&ctx, &mut app, vec![]);
+        run_app_frame(&ctx, &mut app, vec![]);
+        assert!(!crate::interface::overlay_open(&ctx), "first Escape closed EditMenu");
+        assert!(app.text_edit.as_ref().unwrap().style_snapshot.is_some(), "style snapshot survived EditMenu open/close");
+
+        // Second Escape cancels Size: document and editor both revert while keeping "Hello world" dirty.
+        run_app_frame(&ctx, &mut app, key_tap(egui::Key::Escape));
+        run_app_frame(&ctx, &mut app, vec![]);
+        let te = app.text_edit.as_ref().expect("text editor stayed open after second Escape");
+        assert_eq!(te.text, "Hello world");
+        assert_eq!(te.original, "Hello", "uncommitted text stays dirty after second Escape");
+        assert!((te.summary().size.unwrap() - 24.0).abs() < 1e-3, "selected word reverted to 24 px");
+        assert_eq!(text_block(&app).text, "Hello", "document reverted to pre-edit text");
+        assert_eq!(app.s.history().undo_len(), undo_before, "cancelled edit left no undo step");
+
+        // Committing the text edit preserves "Hello world" at 24 px and Undo restores "Hello".
+        crate::stage::commit_text(&mut app);
+        let committed = text_block(&app);
+        assert_eq!(committed.text, "Hello world");
+        assert!(committed.styled_runs().iter().all(|r| (r.style.size - 24.0).abs() < 1e-3));
+        assert_eq!(app.s.history().undo_len(), undo_before + 1);
+        app.run("edit.undo", json!({}));
+        assert_eq!(text_block(&app).text, "Hello");
+    }
+
+    #[test]
+    fn escape_after_arrow_up_step_in_size_reverts_to_stepped_value_in_both_editor_and_document() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some("unused.png".into()));
+        app.run("text.create", json!({"text": "Hello", "x": 80, "y": 80, "size": 24.0}));
+        let id = app.s.selected_elements()[0].1.id;
+        let block = text_block(&app);
+        let undo_before = app.s.history().undo_len();
+
+        let te = TextEditing::new(egui::pos2(80.0, 80.0), Some(id), Some(&block), &app.s.text_style);
+        app.text_edit = Some(te);
+
+        run_app_frame(&ctx, &mut app, vec![]);
+        // Select all characters in the stage text editor so Size edits the text runs, not just a caret style.
+        run_app_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+                egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND },
+            ],
+        );
+        let nodes = run_app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.text_edit.as_ref().unwrap().range(), (0, 5), "whole word selected in stage text");
+        let size_pt = node_center(&nodes, "Font size");
+
+        // Focus Size and press ArrowUp: commits the stepped size as its own undo step while keeping focus.
+        run_app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(size_pt), primary(size_pt, true)]);
+        run_app_frame(&ctx, &mut app, vec![primary(size_pt, false)]);
+        run_app_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.text_edit.as_ref().unwrap().range(), (0, 5), "the stage selection outlives the click that moves the focus to Size");
+        run_app_frame(&ctx, &mut app, key_tap(egui::Key::ArrowUp));
+        run_app_frame(&ctx, &mut app, vec![]);
+        let stepped = app.text_edit.as_ref().unwrap().summary().size.unwrap();
+        assert!(stepped > 24.0, "ArrowUp stepped Size above 24 (got {stepped})");
+        assert_eq!(
+            app.s.history().undo_len(),
+            undo_before + 1,
+            "ArrowUp committed its own undo step (sel={:?}, in_gesture={}, doc_size={}, stepped={stepped}, snap={:?})",
+            app.text_edit.as_ref().unwrap().range(),
+            app.s.in_gesture(),
+            text_block(&app).styled_runs()[0].style.size,
+            app.text_edit.as_ref().unwrap().style_snapshot.is_some(),
+        );
+
+        // Select all, type "40", then press Escape: both editor and document must revert to `stepped`.
+        run_app_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+                egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND },
+            ],
+        );
+        run_app_frame(&ctx, &mut app, vec![egui::Event::Text("40".into())]);
+        run_app_frame(&ctx, &mut app, vec![]);
+        assert!((app.text_edit.as_ref().unwrap().summary().size.unwrap() - 40.0).abs() < 1e-3, "typed 40 live");
+
+        run_app_frame(&ctx, &mut app, key_tap(egui::Key::Escape));
+        run_app_frame(&ctx, &mut app, vec![]);
+        let editor_size = app.text_edit.as_ref().expect("text edit stays open").summary().size.unwrap();
+        let doc_size = text_block(&app).styled_runs()[0].style.size;
+        assert!((editor_size - stepped).abs() < 1e-3, "editor reverted to stepped {stepped}, got {editor_size}");
+        assert!((doc_size - stepped).abs() < 1e-3, "document reverted to stepped {stepped}, got {doc_size}");
+        assert_eq!(app.s.history().undo_len(), undo_before + 1, "Escape left only the ArrowUp undo step");
+    }
+
+    #[test]
+    fn blurring_text_style_number_to_another_field_does_not_steal_focus_back() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some("unused.png".into()));
+        app.run("text.create", json!({"text": "Hello", "x": 80, "y": 80, "size": 24.0}));
+        let id = app.s.selected_elements()[0].1.id;
+        let block = text_block(&app);
+        let mut te = TextEditing::new(egui::pos2(80.0, 80.0), Some(id), Some(&block), &app.s.text_style);
+        te.sel = (0, 5);
+        app.text_edit = Some(te);
+
+        run_app_frame(&ctx, &mut app, vec![]);
+        let nodes = run_app_frame(&ctx, &mut app, vec![]);
+        let size_pt = node_center(&nodes, "Font size");
+        let letter_pt = node_center(&nodes, "Letter spacing");
+
+        // Focus Size, type an expression ("24+10") that evaluates on blur, then click Letter spacing.
+        run_app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(size_pt), primary(size_pt, true)]);
+        run_app_frame(&ctx, &mut app, vec![primary(size_pt, false)]);
+        run_app_frame(&ctx, &mut app, vec![]);
+        run_app_frame(&ctx, &mut app, vec![egui::Event::Text("24+10".into())]);
+        run_app_frame(&ctx, &mut app, vec![]);
+        run_app_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(letter_pt), primary(letter_pt, true)]);
+        run_app_frame(&ctx, &mut app, vec![primary(letter_pt, false)]);
+        run_app_frame(&ctx, &mut app, vec![]);
+        assert!((app.text_edit.as_ref().unwrap().summary().size.unwrap() - 34.0).abs() < 1e-3, "expression committed on blur");
+        assert!(!ctx.memory(|m| m.has_focus(crate::stage::stage_text_id())), "blurring Size to Letter spacing did not yank focus back to stage text");
     }
 }

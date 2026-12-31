@@ -468,7 +468,8 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
             if crate::interface::edit_ended(&field) {
                 let typed = draft.text.trim();
                 let typed = typed.strip_suffix('%').unwrap_or(typed).trim();
-                if (draft.edited || enter)
+                if !crate::interface::escaped(&field)
+                    && (draft.edited || enter)
                     && let Ok(pct) = typed.parse::<f32>()
                     && pct.is_finite()
                 {
@@ -3103,7 +3104,9 @@ pub struct TextPropEdit {
 #[derive(Default)]
 pub struct TextNumberState {
     pub active: Option<egui::Id>,
+    pub committed: bool,
     pub finished: bool,
+    pub keep_focus: bool,
 }
 
 fn record_text_number(out: &mut Option<TextPropEdit>, state: Option<&mut TextNumberState>, label: &'static str, params: Value, r: egui::Response) {
@@ -3112,6 +3115,9 @@ fn record_text_number(out: &mut Option<TextPropEdit>, state: Option<&mut TextNum
         let holds_focus = crate::interface::holds_focus(&r);
         if r.dragged() || holds_focus {
             state.active = Some(r.id);
+        }
+        if crate::interface::number_committed(&r.ctx) {
+            state.committed = true;
         }
         if (r.drag_stopped() || crate::interface::entered(&r)) && !holds_focus {
             state.finished = true;
@@ -3159,7 +3165,16 @@ pub fn text_more_rows_with(ui: &mut egui::Ui, x: &mut TextExtra, mut numbers: Op
     row_prose(ui, tr!("Link"), |ui| {
         let mut url = x.url.clone().unwrap_or_default();
         let r = ui.add(crate::interface::Input::new(&mut url).desired_width(170.0).mono().hint_text(if x.url.is_none() { tr!("mixed") } else { tr!("https://…") }).name(tr!("Link"))).on_hover_text(tr!("Where the characters link to in SVG and other exports; empty for no link"));
-        if crate::interface::edit_ended(&r) && x.url.as_deref() != Some(url.trim()) {
+        let escaped = crate::interface::escaped(&r);
+        let entered = crate::interface::entered(&r);
+        if let Some(state) = numbers.as_deref_mut() {
+            if escaped || entered {
+                state.finished = true;
+            } else if crate::interface::edit_ended(&r) {
+                state.keep_focus = true;
+            }
+        }
+        if crate::interface::edit_ended(&r) && !escaped && x.url.as_deref() != Some(url.trim()) {
             x.url = Some(url.trim().to_string());
             out = Some(TextPropEdit { label: tr_noop!("Text link"), params: json!({"url": url.trim()}), field: None });
         }

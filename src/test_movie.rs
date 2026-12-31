@@ -988,6 +988,61 @@ mod tests {
     }
 
     #[test]
+    fn reassigned_select_all_shortcut_runs_while_read_only_message_is_focused() {
+        use egui::{Event, Key, Modifiers, PointerButton, accesskit::Role};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some("unused.png".into()));
+        app.prefs.shortcuts = crate::keymap::assign(&app.prefs.shortcuts, "edit.select_all", Some(0), "Ctrl+Shift+A", true).expect("reassign select_all");
+        app.refresh_keymap();
+        app.run("draw.object_drawing", json!({"on": true}));
+        app.run("draw.rect", json!({"x": 40, "y": 40, "w": 60, "h": 40, "fill": "#3366cc", "stroke": null}));
+        app.run("draw.rect", json!({"x": 140, "y": 40, "w": 60, "h": 40, "fill": "#cc3366", "stroke": null}));
+        app.run("edit.deselect", json!({}));
+        assert!(app.s.selected_elements().is_empty());
+
+        let line = "trace: custom keymap check";
+        app.output_log.push((1, line.into()));
+        app.show_panel(crate::dock::Panel::Output);
+        let draw = |app: &mut App, events| {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 940.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output
+        };
+        let press = |pos, pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE };
+        let key_ev = |key, modifiers, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        draw(&mut app, vec![]);
+        let tree = draw(&mut app, vec![]).accesskit_update.unwrap();
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| !n.is_hidden() && n.role() == Role::Label && n.value() == Some(line))
+            .and_then(|(_, n)| n.bounds())
+            .expect("output line");
+        let center = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        draw(&mut app, vec![Event::PointerMoved(center), press(center, true)]);
+        draw(&mut app, vec![press(center, false)]);
+        draw(&mut app, vec![]);
+        assert!(crate::interface::read_only_text_focused(&ctx));
+
+        // Ctrl/Cmd+A still selects the read-only text (and Copy copies it), not the stage.
+        draw(&mut app, vec![key_ev(Key::A, Modifiers::COMMAND, true), key_ev(Key::A, Modifiers::COMMAND, false)]);
+        let copied = draw(&mut app, vec![Event::Copy]).commands.into_iter().rev().find_map(|c| match c {
+            egui::OutputCommand::CopyText(s) => Some(s),
+            _ => None,
+        });
+        assert_eq!(copied.as_deref(), Some(line), "Ctrl/Cmd+A + Copy stays with the focused Output line");
+        assert!(app.s.selected_elements().is_empty(), "Ctrl/Cmd+A did not select stage elements");
+
+        // The reassigned shortcut (Ctrl+Shift+A) still runs edit.select_all on the stage.
+        let chord = Modifiers::COMMAND | Modifiers::SHIFT;
+        draw(&mut app, vec![key_ev(Key::A, chord, true), key_ev(Key::A, chord, false)]);
+        assert_eq!(app.s.selected_elements().len(), 2, "reassigned edit.select_all shortcut selected both stage shapes");
+    }
+
+    #[test]
     fn output_copy_button_copies_all_lines_in_panel_and_test_movie_window() {
         use egui::{Event, Modifiers, PointerButton, accesskit::Role};
         let ctx = egui::Context::default();

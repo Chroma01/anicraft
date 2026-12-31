@@ -477,6 +477,11 @@ impl<N: Numeric> Widget for Number<'_, N> {
                 }
             }
             if !r.dragged() || focused || edit.events.committed().is_some() || edit.escaped {
+                // Craft's field reports no drag stop of its own. The release is in this pass: a scrub left over from
+                // a pass the field did not show in ends without one.
+                if !r.dragged() && !focused && !edit.escaped && ui.input(|i| i.pointer.primary_released()) {
+                    r.flags.insert(egui::response::Flags::DRAG_STOPPED);
+                }
                 ui.data_mut(|d| d.remove_temp::<FieldScrub>(scrub_key));
             }
         }
@@ -1151,5 +1156,54 @@ mod tests {
         run_cols(&mut cols, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
         run_cols(&mut cols, vec![]);
         assert_eq!(cols, 0, "typing Auto sets 0");
+    }
+
+    /// The drag on a number's body stops in the pass of the release, and only there: a field that was not shown when
+    /// the button came up reports no stop when it shows again.
+    #[test]
+    fn number_field_drag_stops_with_the_release_and_not_when_a_hidden_field_shows_again() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 120.));
+        let press =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let run = |value: &mut f32, shown: bool, events: Vec<egui::Event>| {
+            let mut stopped = false;
+            crate::interface::before_input(&ctx, 1.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                if shown {
+                    stopped = ui.add(Number::new(value).speed(0.5).max_decimals(1).name("Angle")).drag_stopped();
+                }
+            });
+            out.textures_delta.clear();
+            let center = out.platform_output.accesskit_update.and_then(|tree| {
+                let b = tree.nodes.iter().find(|(_, n)| n.label() == Some("Angle")).and_then(|(_, n)| n.bounds())?;
+                Some(egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+            });
+            (stopped, center)
+        };
+        let mut value = 20.0_f32;
+        let mut pt = egui::Pos2::ZERO;
+        for _ in 0..3 {
+            pt = run(&mut value, true, vec![]).1.expect("the field's node");
+        }
+        let away = pt + egui::vec2(40.0, 0.0);
+        let drag = |value: &mut f32| {
+            run(value, true, vec![egui::Event::PointerMoved(pt)]);
+            run(value, true, vec![press(pt, true)]);
+            run(value, true, vec![egui::Event::PointerMoved(pt + egui::vec2(20.0, 0.0))]);
+            assert!(!run(value, true, vec![egui::Event::PointerMoved(away)]).0, "no stop while the button is down");
+        };
+
+        drag(&mut value);
+        assert!(value > 20.0, "the drag moved the value ({value})");
+        assert!(run(&mut value, true, vec![press(away, false)]).0, "the release stops the drag");
+        assert!(!run(&mut value, true, vec![]).0, "and only once");
+
+        drag(&mut value);
+        run(&mut value, false, vec![press(away, false)]);
+        assert!(!run(&mut value, true, vec![]).0, "a field hidden at the release reports no stop when it shows again");
     }
 }

@@ -4998,7 +4998,7 @@ impl App {
                 if stop_has_focus && !m.any() && matches!(k, Key::Delete | Key::Backspace) {
                     continue;
                 }
-                if read_only_text && (crate::interface::is_caret_key(*k) || matches!(*id, "edit.copy" | "edit.select_all")) {
+                if read_only_text && crate::interface::is_read_only_text_key(*m, *k) {
                     continue;
                 }
                 if crate::tool_flyouts::consume_shortcut(i, *m, *k, &reserved) {

@@ -5326,7 +5326,9 @@ fn text_editor(app: &mut App, ui: &mut egui::Ui, stage_origin: Pos2, zoom: f32) 
             let r = ui
                 .add(egui::TextEdit::multiline(&mut te.text).id(focused_id).font(crate::theme::stage_text_font(size)).desired_rows(1).desired_width(width).background_color(paper).hint_text(tr!("Type text")).layouter(&mut layouter))
                 .named(tr!("Text on the stage"));
-            if let Some(range) = egui::text_edit::TextEditState::load(ui.ctx(), r.id).and_then(|s| s.cursor.char_range()) {
+            if ui.ctx().memory(|m| m.has_focus(r.id))
+                && let Some(range) = egui::text_edit::TextEditState::load(ui.ctx(), r.id).and_then(|s| s.cursor.char_range())
+            {
                 te.sel = (range.secondary.index.0 as u32, range.primary.index.0 as u32);
             }
             if te.focus {
