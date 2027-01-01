@@ -4,6 +4,7 @@
 //! then reads the pictures on a thread with progress and Cancel. The document changes once, at
 //! the end, through `file.import_image_sequence` or `file.import` (one undo step).
 
+use crate::a11y::Named;
 use crate::app::App;
 use crate::interface::EditorUi as _;
 use crate::theme::{FORM_LABEL_DIALOG, T, TARGET, Type, form_row, text};
@@ -11,7 +12,7 @@ use anicraft_engine::EngineError;
 use anicraft_engine::cmds_sequence::{self, Prepared, Run};
 use anicraft_engine::publish::Control;
 use craft::ui::contract::{Props as _, Show as _};
-use craft::ui::display::{Progress, Spinner};
+use craft::ui::display::Spinner;
 use egui::Key;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -292,6 +293,20 @@ fn choice_summary(files: &[PathBuf], missing: u64, run: &Run, from_picked: bool,
     }
 }
 
+/// Cancel for a phase that runs on a thread, and "Stopping…" once it was pressed. Whether to stop
+/// (the button, or Esc).
+fn cancel_row(ui: &mut egui::Ui, cancelling: bool, tip: &str) -> bool {
+    ui.horizontal(|ui| {
+        let stop = ui.add_enabled(!cancelling, crate::interface::Action::new(tr!("Cancel")).min_size(egui::vec2(96.0, TARGET))).on_hover_text(tip).clicked()
+            || ui.input(|i| i.key_pressed(Key::Escape));
+        if cancelling {
+            ui.caption(text(Type::Caption, tr!("Stopping…")).color(T.text_dim));
+        }
+        stop
+    })
+    .inner
+}
+
 pub fn window(app: &mut App, ctx: &egui::Context) {
     // The Enter that chose the file may still be down when the question first shows: it answers nothing.
     let was_asking = matches!(app.sequence_import.as_ref().map(|d| &d.phase), Some(Phase::Ask { .. }));
@@ -321,14 +336,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     ui.caption(text(Type::Body, searching));
                 });
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(!cancelling, crate::interface::Action::new(tr!("Cancel")).min_size(egui::vec2(96.0, TARGET))).on_hover_text(tr!("Stop searching the folder. The document stays as it is")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                        stop = true;
-                    }
-                    if cancelling {
-                        ui.caption(text(Type::Caption, tr!("Stopping…")).color(T.text_dim));
-                    }
-                });
+                stop |= cancel_row(ui, cancelling, tr!("Stop searching the folder. The document stays as it is"));
             }
             Phase::Ask { run, strict } => {
                 ui.caption(text(Type::Body, tr!("This picture looks like part of a numbered image sequence.")).color(T.text_dim));
@@ -401,23 +409,11 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
                 let cancelling = control.cancelled();
                 ui.caption(text(Type::Body, tr!("Reading the pictures. The document changes when it is done.")));
-                // The count stays readable as text beside the bar, as in the video import window. With no
-                // count yet the bar is busy instead of announcing zero percent.
-                ui.horizontal(|ui| {
-                    ui.caption(text(Type::DataSmall, format!("{done} / {total}")));
-                    let bar = if total > 0 { Progress::new(frac) } else { Progress::indeterminate() };
-                    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), TARGET));
-                    bar.label(tr!("Pictures read")).show_at(ui, rect);
-                });
+                // Craft's Progress is a thin track with no text: this bar, a control high with the count inside it,
+                // stays egui's until the shared one can draw it (craft-libs #13372).
+                ui.add(egui::ProgressBar::new(frac).desired_width(ui.available_width()).text(text(Type::DataSmall, format!("{done} / {total}")))).named(tr!("Pictures read"));
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(!cancelling, crate::interface::Action::new(tr!("Cancel")).min_size(egui::vec2(96.0, TARGET))).on_hover_text(tr!("Stop reading the pictures. The document stays as it is")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                        stop = true;
-                    }
-                    if cancelling {
-                        ui.caption(text(Type::Caption, tr!("Stopping…")).color(T.text_dim));
-                    }
-                });
+                stop |= cancel_row(ui, cancelling, tr!("Stop reading the pictures. The document stays as it is"));
             }
         }
     });
@@ -437,6 +433,24 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         cancel(app);
         ctx.request_repaint();
     }
+}
+
+/// Holds the window in a phase whose thread never finishes (searching, or reading), for tests of
+/// what the window shows meanwhile. Returns the thread's control.
+#[cfg(test)]
+pub(crate) fn hold(app: &mut App, reading: bool) -> Arc<Control> {
+    let control = Arc::new(Control::default());
+    let phase = if reading {
+        let (tx, done) = channel();
+        std::mem::forget(tx);
+        Phase::Reading { params: json!({}), control: control.clone(), done }
+    } else {
+        let (tx, done) = channel();
+        std::mem::forget(tx);
+        Phase::Searching { control: control.clone(), done }
+    };
+    app.sequence_import = Some(SequenceImport { path: PathBuf::from("walk_004.png"), origin: Origin::Sequence, phase, tab: app.tabs.active_id(), doc_origin: app.s.origin });
+    control
 }
 
 #[cfg(test)]
